@@ -572,14 +572,22 @@ case "${1:-}" in
       # 给的是一个符号链接（比如链接进来的 skill）：刷新它指向的位置
       if [ -L "$p" ]; then case "$(readlink "$p")" in /*) p=$(readlink "$p") ;; esac; fi
       if ! hp=$(map_prefix "$p") && ! hp=$(to_host "$p"); then err "这个路径不在共享目录里：$a"; rc=1; continue; fi
+      # 在它所在的目录（以及上一级）里新建再删除一个临时目录。只建临时文件不够：实测要目录的增删才会让缓存失效
       # shellcheck disable=SC2029
-      st=$(ssh -n "$HOST_ALIAS" "p=$(q "$hp"); [ -e \"\$p\" ] && echo exists || echo missing; while [ ! -d \"\$p\" ] && [ \"\$p\" != / ]; do p=\$(dirname \"\$p\"); done; for d in \"\$p\" \"\$(dirname \"\$p\")\"; do t=\"\$d/.hostrun-refresh-\$\$\"; touch \"\$t\" 2>/dev/null && unlink \"\$t\"; done")
+      st=$(ssh -n "$HOST_ALIAS" "p=$(q "$hp"); [ -e \"\$p\" ] && echo exists || echo missing; while [ ! -d \"\$p\" ] && [ \"\$p\" != / ]; do p=\$(dirname \"\$p\"); done; for d in \"\$p\" \"\$(dirname \"\$p\")\"; do t=\"\$d/.hostrun-refresh-\$\$\"; mkdir \"\$t\" 2>/dev/null && sleep 1 && rmdir \"\$t\"; done")
       if [ "$st" = missing ]; then
-        err "宿主机上也没有这个路径：$hp"; rc=1
-      elif [ -e "$p" ]; then
+        err "宿主机上也没有这个路径：$hp"; rc=1; continue
+      fi
+      # 缓存更新有一两秒的延迟，等一会儿再看
+      seen=0; i=0
+      while [ $i -lt 8 ]; do
+        if [ -e "$p" ]; then seen=1; break; fi
+        sleep 1; i=$((i + 1))
+      done
+      if [ $seen -eq 1 ]; then
         echo "已刷新，现在看得到：$p"
       else
-        err "已刷新，但虚拟机里还是看不到：${p}（等几秒再试；还不行就重启虚拟机）"; rc=1
+        err "已刷新，但虚拟机里还是看不到：${p}（过一会儿再试；还不行就重启虚拟机）"; rc=1
       fi
     done
     exit $rc ;;

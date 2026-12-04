@@ -71,7 +71,7 @@ done
 BLOCK=$(mktemp)
 {
   echo "$BEGIN_MARK"
-  echo "# 由 claude-vm-hostrun/scripts/setup-host.sh 生成于 $(date '+%Y-%m-%d %H:%M')。只设置 PATH，"
+  echo "# 由 claude-vm-hostrun/scripts/setup-host.sh 生成。只设置 PATH，"
   echo "# 让虚拟机通过 ssh 下发的非交互命令也能找到常用工具。重新运行 setup-host.sh 会刷新这一段。"
   echo "typeset -U path"
   echo "path=("
@@ -90,6 +90,13 @@ BLOCK=$(mktemp)
 } > "$BLOCK"
 
 touch "$ZSHENV"
+# 标记必须成对：只有开始标记、没有结束标记时，awk 会把后面的内容全部当成旧段落删掉
+NB=$(grep -cxF -- "$BEGIN_MARK" "$ZSHENV"); NE=$(grep -cxF -- "$END_MARK" "$ZSHENV")
+if [ "$NB" != "$NE" ] || [ "$NB" -gt 1 ]; then
+  log "错误：~/.zshenv 里的 claude-vm-hostrun 标记不成对（开始 $NB 个，结束 $NE 个）。为避免误删配置，没有改动它；请手动修好后重跑。"
+  rm -f "$BLOCK"
+  exit 1
+fi
 TMP=$(mktemp)
 awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v cf="$BLOCK" '
   $0 == b { while ((getline l < cf) > 0) print l; skip = 1; found = 1; next }

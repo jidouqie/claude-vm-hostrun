@@ -26,8 +26,11 @@ case "$CPU" in
 esac
 
 # 3. 非交互 PATH
-MISSING=$(ssh "$HOST_ALIAS" 'for t in brew tmux; do command -v $t >/dev/null || printf "%s " $t; done' 2>/dev/null)
-[ -z "$MISSING" ] && pass "宿主机非交互 PATH 能找到 brew、tmux" || fail "宿主机非交互 PATH 找不到：$MISSING"
+if ssh "$HOST_ALIAS" 'command -v tmux >/dev/null' 2>/dev/null; then
+  pass "宿主机非交互 PATH 能找到 tmux"
+else
+  fail "宿主机非交互 PATH 找不到 tmux（后台任务 hostrun -d 需要它）"
+fi
 
 # 4. hostrun 与路径换算
 if command -v hostrun >/dev/null; then
@@ -43,6 +46,10 @@ OUT=$(cd "$SHARE_ROOT" && hostrun 'pwd' 2>&1)
 [ "$OUT" = "$HOST_HOME" ] && pass "前台执行，工作目录正确：$OUT" || fail "前台执行的工作目录不对：$OUT"
 (cd "$SHARE_ROOT" && hostrun 'exit 7') >/dev/null 2>&1
 [ $? -eq 7 ] && pass "退出码原样返回" || fail "退出码没有原样返回"
+OUT=$(cd "$SHARE_ROOT" && hostrun printf '%s|' 'a b' '==' '$HOME' "it's" 2>&1)
+[ "$OUT" = "a b|==|\$HOME|it's|" ] && pass "多个参数原样传到宿主机（空格、==、\$、引号）" || fail "参数转义不对：$OUT"
+OUT=$(printf '1\n2\n3\n' | while read -r x; do hostrun --ls >/dev/null 2>&1; printf '%s' "$x"; done)
+[ "$OUT" = "123" ] && pass "管理命令不会吞掉循环里的标准输入" || fail "管理命令吞掉了标准输入：$OUT"
 
 # 5b. 虚拟机新建的文件，宿主机能写（用新开的 zsh，验证 ~/.zshenv 里的 umask 生效）
 PT=".cache/vmjobs/permcheck-$$"

@@ -50,18 +50,22 @@
 
 虚拟机在共享目录里新建的文件和文件夹，到了宿主机上归 **root** 所有。宿主机用户能写，全靠它们对组可写（宿主机用户在 staff 组里），所以：
 - 虚拟机要保持 `umask 002`（setup-vm.sh 已经写进 `~/.zshenv`）。
-- **新建项目文件夹、`git init`、`git clone` 都放到宿主机上做**，例如 `hostrun -C {{SHARE_ROOT}}/code 'git clone <url>'`。这样仓库目录和 `.git` 归宿主机用户所有，宿主机上的 git 不会报 `dubious ownership`；之后虚拟机在里面改文件、提交都没问题。
+- **新建项目文件夹、`git init`、`git clone` 都放到宿主机上做**，例如 `hostrun -C "{{SHARE_ROOT}}/code" 'git clone <url>'`（路径里有空格，要加引号）。这样仓库目录和 `.git` 归宿主机用户所有，宿主机上的 git 不会报 `dubious ownership`；之后虚拟机在里面改文件、提交都没问题。
 - 宿主机上出现 `Permission denied`（多半是虚拟机以前建的文件）：运行 `hostrun --fixperms <共享路径>`。
 - 宿主机上的 git 报 `dubious ownership`：说明仓库目录是虚拟机建的，归 root 所有。在宿主机上把它复制一份（复制出来的归宿主机用户所有），核对内容一致后再替换原目录；动手前先告诉用户。不要为此放宽 git 的 `safe.directory`。
 
 ## 怎么下发
 
 - 短任务：先 `cd` 到项目的共享路径，再 `hostrun npm run build`。整串 shell 命令用引号括起来：`hostrun 'npm ci && npm test'`。输出和退出码会原样返回。
-- 长任务（可能超过几分钟，或者不能因为 SSH 断开而中断）：用 `hostrun -d <任务名> <命令>`，放进宿主机的 tmux 里跑。
+- `hostrun` 要求当前目录在共享目录里（它会换算成宿主机上的同一个目录）。命令和目录无关时（比如 `brew install`），用 `ssh {{HOST_ALIAS}} '命令'`，或者 `hostrun -C "{{SHARE_ROOT}}" '命令'`。
+- **前台命令被中断或超时后，宿主机上的进程不会跟着停**，会变成看不见的孤儿进程。所以预计超过一分钟、或者可能超过工具超时的命令，一律用下面的 `-d` 后台方式；万一前台命令已经超时，用 `ssh {{HOST_ALIAS}} 'pgrep -fl 关键字'` 找到它，确认后再结束。
+- 长任务（可能超过一分钟，或者不能因为 SSH 断开而中断）：用 `hostrun -d <任务名> <命令>`，放进宿主机的 tmux 里跑。
   - `hostrun --log <任务名>` 看日志，加 `-f` 持续跟踪。
   - `hostrun --wait <任务名>` 等任务结束，返回它的退出码。
   - `hostrun --ls` 列出后台任务，`hostrun --kill <任务名>` 结束任务。
   - 日志在宿主机的 `~/.cache/vmjobs/<任务名>.log`，最后一行是 `EXIT=<退出码>`。
+  - 后台任务跑在独立的 tmux 服务里（`tmux -L vmjobs`），和用户自己的 tmux 会话互不影响；后台任务读不到键盘输入，需要交互确认的命令要加 `-y` 之类的参数。
+- 通过 SSH 执行时只有 PATH 和终端里一致，用户在 `~/.zshrc` 里设置的其他环境变量（Homebrew 镜像、conda 环境、各种 `*_HOME`）不会带上。命令依赖这些变量时，用 `hostrun 'zsh -lic "命令"'` 加载完整环境。
 - 宿主机上的 dev server 要从虚拟机访问时，让它监听 0.0.0.0，然后在虚拟机里打开 `http://{{HOST_IP}}:端口`。
 - SSH 会话里没法弹出钥匙串窗口，也没法做图形界面授权。需要这类授权的命令，请用户在宿主机上处理。
 - git 推送、拉取走宿主机的 GitHub SSH 密钥，不需要钥匙串：远程地址用 `git@github.com:...` 形式，再 `hostrun git push`。不要因为 `gh` 读不到登录状态，就让用户去宿主机终端推送。

@@ -35,12 +35,17 @@ EOF
 [ -n "$HOST_HOME" ] || { err "缺少配置 HOST_HOME，请先运行 claude-vm-hostrun/scripts/setup-vm.sh"; exit 1; }
 
 # ---------- 在宿主机上执行一段 zsh 脚本（base64 传输，避免引号嵌套；stdin 仍然转发给命令）----------
+# 第二个参数传 nostdin 时不读本地 stdin（管理命令和后台任务用），这样在 while read 循环里调用不会吞掉循环的输入
 SSH_TTY_OPT=""
 remote_zsh() {
-  local b64
+  local b64 nflag=""
+  [ "${2:-}" = "nostdin" ] && nflag="-n"
   b64=$(printf '%s' "$1" | base64 | tr -d '\n')
-  ssh $SSH_TTY_OPT "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $b64 | base64 --decode)\""
+  ssh $nflag $SSH_TTY_OPT "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $b64 | base64 --decode)\""
 }
+
+# 后台任务用独立的 tmux 服务（socket 名 vmjobs），和用户自己在宿主机上开的 tmux 会话互不影响
+TM="tmux -L vmjobs"
 
 # ---------- Finder 替身 ----------
 is_alias_file() {
@@ -57,15 +62,31 @@ if let d = try? URL.bookmarkData(withContentsOf: u),
 } else { exit(1) }' 2>/dev/null
 }
 
+# ---------- 解析符号链接，得到物理路径 ----------
+physical_path() {
+  local d
+  if [ -d "$1" ]; then
+    (cd "$1" 2>/dev/null && pwd -P)
+  else
+    d=$(dirname "$1")
+    [ -d "$d" ] || return 1
+    printf '%s/%s\n' "$(cd "$d" 2>/dev/null && pwd -P)" "$(basename "$1")"
+  fi
+}
+
 # ---------- 虚拟机路径 → 宿主机路径 ----------
 to_host() {
-  local p="$1" cur rest target
+  local p="$1" cur rest target phys hp
   case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
   p="${p%/}"; [ -z "$p" ] && p="/"
   case "$p" in
     "$SHARE_ROOT") printf '%s\n' "$HOST_HOME"; return 0 ;;
-    "$SHARE_ROOT"/*) printf '%s\n' "$HOST_HOME${p#$SHARE_ROOT}"; return 0 ;;
+    "$SHARE_ROOT"/*) printf '%s\n' "$HOST_HOME${p#"$SHARE_ROOT"}"; return 0 ;;
   esac
+  # 路径经过符号链接（比如 ~/code -> 共享目录里的 code）：换成物理路径再试一次
+  if [ "${2:-}" != "nophys" ] && phys=$(physical_path "$p") && [ "$phys" != "$p" ]; then
+    if hp=$(to_host "$phys" nophys); then printf '%s\n' "$hp"; return 0; fi
+  fi
   # 路径里某一级是 Finder 替身（比如 ~/Desktop/code/项目）
   cur="$p"; rest=""
   while [ "$cur" != "/" ] && [ -n "$cur" ]; do
@@ -90,7 +111,8 @@ valid_name() {
   case "$1" in ""|*[!A-Za-z0-9_-]*) err "任务名只能包含字母、数字、_ 和 -：$1"; return 1 ;; esac
 }
 
-q() { printf '%q' "$1"; }
+# 用单引号转义参数。不用 printf %q：它不转义 = 开头的词，zsh 会把 == 、=ls 这类参数当成命令路径去展开
+q() { local s=$1 sq="'" rp="'\\''"; printf "'%s'" "${s//$sq/$rp}"; }
 
 # ---------- 子命令 ----------
 case "${1:-}" in
@@ -121,28 +143,32 @@ case "${1:-}" in
   --ls)
     remote_zsh 'J="$HOME/.cache/vmjobs"
 echo "运行中的后台任务："
-tmux ls 2>/dev/null | sed "s/^/  /" || true
-tmux ls >/dev/null 2>&1 || echo "  （无）"
+'"$TM"' ls 2>/dev/null | sed "s/^/  /" || true
+'"$TM"' ls >/dev/null 2>&1 || echo "  （无）"
 echo "最近的日志（~/.cache/vmjobs）："
 logs=("$J"/*.log(Nom[1,10]))
 (( ${#logs} )) || echo "  （无）"
 for f in $logs; do
   n=${f:t:r}; last=$(grep "^EXIT=" "$f" | tail -n 1)
-  if tmux has-session -t "=$n" 2>/dev/null; then s="运行中"; else s="${last:-未结束或被中断}"; fi
+  if '"$TM"' has-session -t "=$n" 2>/dev/null; then s="运行中"; else s="${last:-未结束或被中断}"; fi
   printf "  %-24s %s\n" "$n" "$s"
-done'
+done' nostdin
     exit $? ;;
 
   --log)
     shift; name="${1:-}"; valid_name "$name" || exit 1; shift
     follow=0; lines=100
     while [ $# -gt 0 ]; do
-      case "$1" in -f) follow=1; shift ;; -n) lines="$2"; shift 2 ;; *) err "未知参数 $1"; exit 1 ;; esac
+      case "$1" in
+        -f) follow=1; shift ;;
+        -n) [ $# -ge 2 ] || { err "-n 后面缺少行数"; exit 1; }; lines="$2"; shift 2 ;;
+        *) err "未知参数 $1"; exit 1 ;;
+      esac
     done
     if [ $follow -eq 1 ]; then
-      remote_zsh "tail -n $(q "$lines") -f \"\$HOME/.cache/vmjobs/$name.log\""
+      remote_zsh "tail -n $(q "$lines") -f \"\$HOME/.cache/vmjobs/$name.log\"" nostdin
     else
-      remote_zsh "tail -n $(q "$lines") \"\$HOME/.cache/vmjobs/$name.log\""
+      remote_zsh "tail -n $(q "$lines") \"\$HOME/.cache/vmjobs/$name.log\"" nostdin
     fi
     exit $? ;;
 
@@ -150,15 +176,15 @@ done'
     shift; name="${1:-}"; valid_name "$name" || exit 1
     remote_zsh "L=\"\$HOME/.cache/vmjobs/$name.log\"
 [ -f \"\$L\" ] || { echo \"没有这个任务：$name\" >&2; exit 1; }
-while tmux has-session -t '=$name' 2>/dev/null; do sleep 2; done
+while $TM has-session -t '=$name' 2>/dev/null; do sleep 2; done
 tail -n 30 \"\$L\"
 code=\$(grep '^EXIT=' \"\$L\" | tail -n 1 | cut -d= -f2)
-exit \${code:-1}"
+exit \${code:-1}" nostdin
     exit $? ;;
 
   --kill)
     shift; name="${1:-}"; valid_name "$name" || exit 1
-    remote_zsh "tmux kill-session -t '=$name' && echo '已结束：$name'"
+    remote_zsh "$TM kill-session -t '=$name' && echo '已结束：$name'" nostdin
     exit $? ;;
 esac
 
@@ -166,8 +192,8 @@ esac
 workdir="$PWD"; detach=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    -C) workdir="$2"; shift 2 ;;
-    -d) detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
+    -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
+    -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
     -t) SSH_TTY_OPT="-t"; shift ;;
     --) shift; break ;;
     *) break ;;
@@ -181,7 +207,12 @@ if ! hdir=$(to_host "$workdir"); then
   exit 1
 fi
 
-if [ $# -eq 1 ]; then cmd="$1"; else cmd=$(printf '%q ' "$@"); fi
+if [ $# -eq 1 ]; then
+  cmd="$1"
+else
+  cmd=""
+  for a in "$@"; do cmd="$cmd$(q "$a") "; done
+fi
 job="cd -- $(q "$hdir") || exit 97
 $cmd"
 
@@ -193,9 +224,9 @@ fi
 job_b64=$(printf '%s' "$job" | base64 | tr -d '\n')
 remote_zsh "J=\"\$HOME/.cache/vmjobs\"; N=$detach
 mkdir -p \"\$J\"
-if tmux has-session -t \"=\$N\" 2>/dev/null; then echo \"宿主机上已经有同名任务在运行：\$N\" >&2; exit 4; fi
+if $TM has-session -t \"=\$N\" 2>/dev/null; then echo \"宿主机上已经有同名任务在运行：\$N\" >&2; exit 4; fi
 printf %s $job_b64 | base64 --decode > \"\$J/\$N.sh\"
 : > \"\$J/\$N.log\"
-tmux new-session -d -s \"\$N\" \"zsh '\$J/\$N.sh' >> '\$J/\$N.log' 2>&1; echo EXIT=\\\$? >> '\$J/\$N.log'\"
+$TM new-session -d -s \"\$N\" \"zsh '\$J/\$N.sh' < /dev/null >> '\$J/\$N.log' 2>&1; echo EXIT=\\\$? >> '\$J/\$N.log'\"
 echo \"已在宿主机后台启动：\$N（工作目录 $hdir）\"
-echo \"查看日志：hostrun --log \$N    等待结束：hostrun --wait \$N\""
+echo \"查看日志：hostrun --log \$N    等待结束：hostrun --wait \$N\"" nostdin

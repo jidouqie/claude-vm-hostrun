@@ -29,6 +29,14 @@
 - 虚拟机自己的目录（`/Users/{{VM_USER}}/...`、临时目录、/tmp）宿主机**看不到**。要交给宿主机处理的文件，必须放在共享目录里。
 - 宿主机上生成的产物，会直接出现在虚拟机里对应的共享路径下，不需要拷贝。
 
+## 共享目录的文件权限（重要）
+
+虚拟机在共享目录里新建的文件和文件夹，到了宿主机上归 **root** 所有。宿主机用户能写，全靠它们对组可写（宿主机用户在 staff 组里），所以：
+- 虚拟机要保持 `umask 002`（setup-vm.sh 已经写进 `~/.zshenv`）。
+- **新建项目文件夹、`git init`、`git clone` 都放到宿主机上做**，例如 `hostrun -C {{SHARE_ROOT}}/code 'git clone <url>'`。这样仓库目录和 `.git` 归宿主机用户所有，宿主机上的 git 不会报 `dubious ownership`；之后虚拟机在里面改文件、提交都没问题。
+- 宿主机上出现 `Permission denied`（多半是虚拟机以前建的文件）：运行 `hostrun --fixperms <共享路径>`。
+- 宿主机上的 git 报 `dubious ownership`：说明仓库目录是虚拟机建的，归 root 所有。在宿主机上把它复制一份（复制出来的归宿主机用户所有），核对内容一致后再替换原目录；动手前先告诉用户。不要为此放宽 git 的 `safe.directory`。
+
 ## 怎么下发
 
 - 短任务：先 `cd` 到项目的共享路径，再 `hostrun npm run build`。整串 shell 命令用引号括起来：`hostrun 'npm ci && npm test'`。输出和退出码会原样返回。

@@ -197,6 +197,27 @@ case ":$PATH:" in
     ;;
 esac
 
+# ---------------------------------------------------------------- 8b. 共享目录权限
+# 虚拟机在共享目录里新建的文件，在宿主机上归 root 所有（Parallels 的行为）。
+# 宿主机用户在 staff 组里，所以只要新文件对组可写（umask 002），宿主机就能照常读写、新建和删除。
+step "共享目录权限（umask 002）"
+B=$(mktemp)
+printf '%s\n%s\n%s\n%s\n' '# >>> claude-vm-hostrun >>>' \
+  '# 在共享目录里新建的文件到了宿主机上归 root 所有；组可写，宿主机用户（staff 组）才能继续读写。' \
+  'umask 002' '# <<< claude-vm-hostrun <<<' > "$B"
+replace_block "$HOME/.zshenv" '# >>> claude-vm-hostrun >>>' '# <<< claude-vm-hostrun <<<' "$B"
+rm -f "$B"
+ok "终端和 shell 命令：已在 ~/.zshenv 设置 umask 002"
+NEED_LAUNCHD_UMASK=0
+if grep -q 'umask 002\|Umask' /private/var/db/com.apple.xpc.launchd/config/user.plist 2>/dev/null; then
+  ok "图形界面 App（含 Claude）：已通过 launchd 设置 umask 002"
+else
+  NEED_LAUNCHD_UMASK=1
+  echo "   ! 图形界面 App（含 Claude 桌面版的文件读写工具）还没有设置 umask 002。"
+  echo "     请在【虚拟机】终端里运行下面这条（需要输入虚拟机的登录密码），然后重启虚拟机："
+  echo "       sudo launchctl config user umask 002"
+fi
+
 # ---------------------------------------------------------------- 9. CLAUDE.md
 if [ $WRITE_CLAUDE_MD -eq 1 ]; then
   step "写入全局规则 ~/.claude/CLAUDE.md"
@@ -219,4 +240,8 @@ fi
 step "端到端自检"
 PATH="$HOME/.local/bin:$PATH" bash "$SCRIPT_DIR/verify.sh" || exit 1
 
-printf '\n全部完成。以后在虚拟机里用 hostrun（或 ssh %s）把重活交给宿主机。\n建议现在给虚拟机拍一个 Parallels 快照，作为干净的基线。\n' "$ALIAS"
+printf '\n全部完成。以后在虚拟机里用 hostrun（或 ssh %s）把重活交给宿主机。\n' "$ALIAS"
+if [ $NEED_LAUNCHD_UMASK -eq 1 ]; then
+  printf '还差一步：在虚拟机终端运行 sudo launchctl config user umask 002，然后重启虚拟机。\n'
+fi
+printf '建议现在给虚拟机拍一个 Parallels 快照，作为干净的基线。\n'

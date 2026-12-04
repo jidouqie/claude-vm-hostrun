@@ -22,6 +22,7 @@ usage() {
   hostrun --ls                                 列出宿主机上运行中的后台任务和最近的日志
   hostrun --kill 任务名                        结束后台任务
   hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持 Finder 替身）
+  hostrun --fixperms 路径…                     让共享目录里的文件对组可写，修复宿主机上 Permission denied
 
 管理功能都用 -- 开头，所以 hostrun ls、hostrun kill 之类会照常当作宿主机命令执行。
 
@@ -100,6 +101,20 @@ case "${1:-}" in
     rc=0
     for a in "$@"; do
       if hp=$(to_host "$a"); then printf '%s\n' "$hp"; else err "宿主机看不到这个路径：$a"; rc=1; fi
+    done
+    exit $rc ;;
+
+  --fixperms)
+    # 虚拟机新建的文件在宿主机上归 root 所有；加上组写权限后，宿主机用户（staff 组）就能读写、新建、删除
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    rc=0
+    for a in "$@"; do
+      case "$a" in /*) p="$a" ;; *) p="$PWD/$a" ;; esac
+      case "$p" in
+        "$SHARE_ROOT"/*)
+          if chmod -R g+w "$p"; then echo "已修复：$p"; else rc=1; fi ;;
+        *) err "只处理共享目录里的路径：$a"; rc=1 ;;
+      esac
     done
     exit $rc ;;
 

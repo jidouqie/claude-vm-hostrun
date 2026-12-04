@@ -43,8 +43,11 @@ bash "$REPO/scripts/setup-vm.sh"
 
 1. 通过 SSH 在宿主机上执行 `setup-host.sh`：没有 tmux 就用 Homebrew 装上，在 `~/.zshenv` 里写入一段带标记的 PATH 配置，并建好 `~/.cache/vmjobs`。
 2. 把 `hostrun` 装到虚拟机的 `~/.local/bin`。
-3. 用 `templates/CLAUDE.md.tmpl` 生成规则，写进虚拟机的 `~/.claude/CLAUDE.md`。这一段带标记，重复运行只会更新这一段，不会重复追加。
-4. 运行 `verify.sh` 做端到端自检。
+3. 在虚拟机的 `~/.zshenv` 里设置 `umask 002`。原因是虚拟机在共享目录里新建的文件到了宿主机上归 root 所有，必须对组可写，宿主机用户才能继续读写。
+4. 用 `templates/CLAUDE.md.tmpl` 生成规则，写进虚拟机的 `~/.claude/CLAUDE.md`。这一段带标记，重复运行只会更新这一段，不会重复追加。
+5. 运行 `verify.sh` 做端到端自检。
+
+如果输出里提示还没设置 launchd 的 umask，请用户在虚拟机终端里运行 `sudo launchctl config user umask 002` 并重启虚拟机。这条命令需要虚拟机密码，**由用户本人执行**。不做这一步的话，Claude 桌面版用文件工具新建的文件，宿主机将改不了。
 
 ## 3. 自检
 
@@ -58,12 +61,14 @@ bash "$REPO/scripts/verify.sh"
 - 命令确实跑在物理 CPU 上，CPU 名称里没有 `(Virtual)`。
 - 宿主机上能直接找到 tmux 和 brew。
 - 后台任务能正常运行，并且产物会出现在虚拟机的共享目录里。
+- 虚拟机新建的文件，宿主机能写入。
 
 ## 4. 告诉用户
 
 用两三句话说明：
 - 宿主机 IP 和用户名是什么。
 - 以后重活会自动走宿主机。
+- 新建项目、`git init`、`git clone` 会放到宿主机上做（原因见 README 的「共享目录的文件权限」）。
 - 建议现在给虚拟机拍一个 Parallels 快照，作为干净的基线。
 
 ## 注意

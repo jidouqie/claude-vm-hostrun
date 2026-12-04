@@ -74,6 +74,12 @@ bash "/Volumes/My Shared Files/Home/code/claude-vm-hostrun/scripts/setup-vm.sh"
 
 照提示把公钥装到宿主机后，**再运行一次同一条命令**。第二次会完成剩下的所有步骤并自检。
 
+最后，在虚拟机终端里运行下面这条命令（需要输入虚拟机的登录密码），然后重启虚拟机。原因见下面的「共享目录的文件权限」：
+
+```bash
+sudo launchctl config user umask 002
+```
+
 如果是让虚拟机里的 Claude 来配置，直接告诉它：
 
 > 按 `/Volumes/My Shared Files/Home/code/claude-vm-hostrun/REPLICATE.md` 把这台虚拟机配好。
@@ -93,9 +99,23 @@ hostrun --ls                          # 列出宿主机上的后台任务
 hostrun --kill build                  # 结束任务
 hostrun --path ~/Desktop/code         # 把虚拟机路径换算成宿主机路径（支持 Finder 替身）
 hostrun -C /Users/<宿主机用户>/code/x make   # 指定工作目录（共享路径或宿主机路径都可以）
+hostrun --fixperms 某目录             # 让共享目录里的文件对组可写，修复宿主机上的 Permission denied
 ```
 
 当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。
+
+## 共享目录的文件权限
+
+**现象：** 虚拟机在共享目录里新建的文件和文件夹，到了宿主机上归 **root** 所有，这是 Parallels 的行为，目前没有找到对应的设置。如果不处理，会出现两个问题：
+- 宿主机用户改不了这些文件，在这些文件夹里也建不了新文件。比如在虚拟机建的项目里，宿主机跑 `npm install` 会报 `Permission denied`。
+- 虚拟机建的 git 仓库，宿主机上的 git 会以 `dubious ownership` 为由拒绝操作。
+
+**处理方法：**
+1. **让虚拟机新建的文件对组可写（umask 002）。** 宿主机用户在 staff 组里，所以文件虽然归 root，宿主机照样能读写、新建和删除。
+   - 终端和 shell 命令：`setup-vm.sh` 会在虚拟机的 `~/.zshenv` 里设置。
+   - 图形界面 App（包括 Claude 桌面版的文件读写工具）：需要你手动运行一次 `sudo launchctl config user umask 002`，然后重启虚拟机。
+2. **新建项目、`git init`、`git clone` 都在宿主机上做**（用 `hostrun`）。这样仓库目录和 `.git` 归宿主机用户所有，git 不会再报错。全局规则里已经写明，Claude 会照做。
+3. **修复以前建的文件：** 运行 `hostrun --fixperms <路径>`。如果是虚拟机建的 git 仓库，就在宿主机上复制一份再替换原目录，不需要放宽 git 的 `safe.directory`。
 
 ## 文件
 
@@ -114,6 +134,7 @@ hostrun -C /Users/<宿主机用户>/code/x make   # 指定工作目录（共享�
 - 删除 `~/.ssh/config` 中 `claude-vm-hostrun` 标记之间的内容。
 - 删除 `~/.claude/CLAUDE.md` 中 `claude-vm-hostrun` 标记之间的内容。
 - 删除 `~/.local/bin/hostrun`、`~/.config/claude-vm-hostrun/`、`~/.ssh/id_<别名>*`。
+- 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。如果不再需要，运行 `sudo launchctl config user umask 022` 恢复默认值。
 
 在宿主机上：
 - 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。

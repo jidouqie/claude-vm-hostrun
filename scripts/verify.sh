@@ -44,6 +44,16 @@ OUT=$(cd "$SHARE_ROOT" && hostrun 'pwd' 2>&1)
 (cd "$SHARE_ROOT" && hostrun 'exit 7') >/dev/null 2>&1
 [ $? -eq 7 ] && pass "退出码原样返回" || fail "退出码没有原样返回"
 
+# 5b. 虚拟机新建的文件，宿主机能写（用新开的 zsh，验证 ~/.zshenv 里的 umask 生效）
+PT=".cache/vmjobs/permcheck-$$"
+zsh -c "mkdir -p '$SHARE_ROOT/$PT' && echo vm > '$SHARE_ROOT/$PT/f'"
+if ssh "$HOST_ALIAS" "echo host >> ~/$PT/f && touch ~/$PT/g" 2>/dev/null; then
+  pass "虚拟机新建的文件和文件夹，宿主机能写入（umask 002 生效）"
+else
+  fail "宿主机写不了虚拟机新建的文件：检查虚拟机 ~/.zshenv 里的 umask 002"
+fi
+rm -rf "${SHARE_ROOT:?}/$PT"
+
 # 6. 后台任务 + 产物出现在共享目录
 N="verify-$$"
 OUTFILE=".cache/vmjobs/$N.out"

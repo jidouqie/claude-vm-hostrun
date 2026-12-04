@@ -19,6 +19,7 @@ SHARE_ROOT=""; SHARE_SET=0
 MAPS=(); MAPS_SET=0
 KEYCHAIN=""
 VM_NAME_ARG=""
+WATCHDOG=""
 WRITE_CLAUDE_MD=1
 FORCE=0
 
@@ -34,6 +35,8 @@ usage() {
   --map VM=HOST      额外的共享目录：虚拟机路径=宿主机路径，可以写多次。
                      例如只共享了 code 目录：--share '' --map "/Volumes/My Shared Files/code=/Users/me/code"
   --clear-maps       清掉以前用 --map 设置的额外共享目录
+  --watchdog on|off  共享目录自动修复的定时任务。打开后，虚拟机里每两分钟核对一次共享目录，
+                     发现因为缓存过期而看不到的文件就自动刷新。默认不启用；设置过一次之后会记住
   --vm-name NAME     这台虚拟机的名字，默认用系统的主机名。多台虚拟机共用一台宿主机时，
                      给每台起不同的名字（从同一个镜像克隆出来的虚拟机主机名是一样的）
   --keychain on|off  让 hostrun 的任务能读宿主机的钥匙串（gh、lark-cli 等的登录状态）。
@@ -63,6 +66,10 @@ while [ $# -gt 0 ]; do
       case "$2" in /*=/*) ;; *) die 1 "--map 的格式是 虚拟机路径=宿主机路径，两边都要是绝对路径：$2" ;; esac
       MAPS[${#MAPS[@]}]="$2"; MAPS_SET=1; shift 2 ;;
     --clear-maps) MAPS=(); MAPS_SET=1; shift ;;
+    --watchdog)
+      need "$@"
+      case "$2" in on|off) WATCHDOG="$2" ;; *) die 1 "--watchdog 后面要写 on 或 off：$2" ;; esac
+      shift 2 ;;
     --vm-name)
       need "$@"
       case "$2" in ""|*[!A-Za-z0-9_-]*) die 1 "--vm-name 只能包含字母、数字、_ 和 -：$2" ;; esac
@@ -79,14 +86,14 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------- 沿用上一次的设置
-P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=(); P_KEYCHAIN=""; P_VM_NAME=""
+P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=(); P_KEYCHAIN=""; P_VM_NAME=""; P_WATCHDOG=""
 load_prev() {
-  local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME="" KEYCHAIN=""
+  local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME="" KEYCHAIN="" WATCHDOG=""
   local SHARE_MAPS
   SHARE_MAPS=()
   # shellcheck disable=SC1091
   . "$CONF_DIR/env" || return 1
-  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT; P_KEYCHAIN=$KEYCHAIN; P_VM_NAME=$VM_NAME
+  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT; P_KEYCHAIN=$KEYCHAIN; P_VM_NAME=$VM_NAME; P_WATCHDOG=$WATCHDOG
   P_MAPS=( ${SHARE_MAPS[@]+"${SHARE_MAPS[@]}"} )
 }
 [ -f "$CONF_DIR/env" ] && load_prev
@@ -101,6 +108,8 @@ fi
 if [ $MAPS_SET -eq 0 ]; then MAPS=( ${P_MAPS[@]+"${P_MAPS[@]}"} ); fi
 # 没指定时沿用上次；上次也没设置过就不去动宿主机上的钥匙串设置
 [ -n "$KEYCHAIN" ] || KEYCHAIN=${P_KEYCHAIN:-}
+# 定时任务是常驻的后台任务，要用户明确打开才装
+[ -n "$WATCHDOG" ] || WATCHDOG=${P_WATCHDOG:-off}
 
 # 把 BLOCK_FILE 的内容（含首尾标记行）写进 FILE：已有同标记段则原地替换，没有则追加到末尾
 replace_block() {
@@ -277,6 +286,7 @@ mkdir -p "$CONF_DIR"
   printf ' )\n'
   printf 'VM_NAME=%q\n' "$VM_NAME"
   printf 'KEYCHAIN=%q\n' "$KEYCHAIN"
+  printf 'WATCHDOG=%q\n' "$WATCHDOG"
   printf 'REPO=%q\n' "$REPO"
 } > "$CONF_DIR/env"
 mkdir -p "$HOME/.local/bin"
@@ -319,6 +329,58 @@ else
   echo "   ! 图形界面 App（含 Claude 桌面版的文件读写工具）还没有设置 umask 002。"
   echo "     请在【虚拟机】终端里运行下面这条（需要输入虚拟机的登录密码），然后重启虚拟机："
   echo "       sudo launchctl config user umask 002"
+fi
+
+# ---------------------------------------------------------------- 8c. 共享目录自动修复
+# 共享目录的驱动有时会缓存过期的目录列表（实测发生在给运行中的虚拟机拍快照之后），宿主机上有的东西
+# 虚拟机里看不到，链接进来的 skill 也跟着读不到。装一个定时任务：登录时和之后每两分钟运行一次
+# hostrun --heal，发现这种情况就自动刷新。一切正常时它只花零点几秒，什么都不输出。
+# 这是一个常驻的后台任务，所以默认不装，要用 --watchdog on 明确打开
+step "共享目录自动修复（定时任务）"
+HEAL_LABEL=com.claude-vm-hostrun.heal
+HEAL_PLIST="$HOME/Library/LaunchAgents/$HEAL_LABEL.plist"
+HEAL_LOG="$HOME/Library/Logs/claude-vm-hostrun-heal.log"
+VM_GUI="gui/$(id -u)"
+if [ "$WATCHDOG" = off ]; then
+  if [ -f "$HEAL_PLIST" ]; then
+    launchctl bootout "$VM_GUI/$HEAL_LABEL" >/dev/null 2>&1 || true
+    rm -f -- "$HEAL_PLIST"
+    ok "已卸载定时任务 $HEAL_LABEL"
+  else
+    echo "   · 没有启用。打开：setup-vm.sh --watchdog on；不打开的话，发现共享目录里的东西看不到时手动运行 hostrun --heal"
+  fi
+else
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  B=$(mktemp)
+  cat > "$B" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- claude-vm-hostrun：定时检查共享目录有没有因为缓存过期而看不到的东西，有就自动刷新。卸载：setup-vm.sh --watchdog off -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$HEAL_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string><string>-c</string>
+    <string>"\$HOME/.local/bin/hostrun" --heal -q >> "\$HOME/Library/Logs/claude-vm-hostrun-heal.log" 2>&amp;1</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>120</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+EOF
+  if cmp -s "$B" "$HEAL_PLIST" && launchctl print "$VM_GUI/$HEAL_LABEL" >/dev/null 2>&1; then
+    rm -f -- "$B"
+  else
+    mv "$B" "$HEAL_PLIST"
+    launchctl bootout "$VM_GUI/$HEAL_LABEL" >/dev/null 2>&1 || true
+    launchctl bootstrap "$VM_GUI" "$HEAL_PLIST" >/dev/null 2>&1 || echo "   ! 定时任务没有装上（launchctl bootstrap 失败）。可以手动运行 hostrun --heal"
+  fi
+  if launchctl print "$VM_GUI/$HEAL_LABEL" >/dev/null 2>&1; then
+    ok "定时任务已启用：登录时和每两分钟检查一次，日志在 $HEAL_LOG"
+  fi
 fi
 
 # ---------------------------------------------------------------- 9. 全局规则和 skill

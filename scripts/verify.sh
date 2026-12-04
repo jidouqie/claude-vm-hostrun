@@ -136,7 +136,7 @@ done
 if [ -z "$BROKEN" ]; then
   pass "链接进来的 skill 都读得到"
 else
-  fail "这些 skill 的链接读不到（共享目录缓存过期的话运行 hostrun --refresh <路径>）：$BROKEN"
+  fail "这些 skill 的链接读不到（共享目录缓存过期的话运行 hostrun --heal）：$BROKEN"
 fi
 
 # 清理测试留下的东西（目录名和任务名都带本进程号，不会碰到别的文件）

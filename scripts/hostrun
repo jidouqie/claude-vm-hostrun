@@ -33,6 +33,7 @@ usage() {
   hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持符号链接和 Finder 替身）
   hostrun --fixperms 路径…                     让共享目录里的文件对组可写，修复宿主机上 Permission denied
   hostrun --refresh 路径…                      宿主机上有、虚拟机里却看不到的共享文件：刷新共享目录的缓存
+  hostrun --heal                               核对共享目录和 skill 链接，发现看不到的自动刷新（虚拟机里有定时任务每两分钟做一次）
 
 工具和 skill 都装在宿主机上，虚拟机里只做转发：
   hostrun --shim 命令名…                       给宿主机上的命令建一个转发命令（放在 ~/.local/bin），之后在虚拟机里像本地命令一样用
@@ -490,6 +491,99 @@ manifest_del() {
 }
 manifest_cat() { manifest_run "cat \"\$f\""; }
 
+# ---------- 自动修复共享目录 ----------
+# 共享目录的驱动有时会缓存过期的目录列表（实测发生在给运行中的虚拟机拍快照之后）：宿主机上有的文件和目录，
+# 虚拟机里看不到，链接进来的 skill 也跟着读不到。heal 向宿主机要几个关键目录的真实列表，逐项核对虚拟机里
+# 是否看得到；有看不到的，就在宿主机上那个目录里新建再删除一个临时目录，让虚拟机的缓存失效。
+# 返回 0 一切正常或已修好；1 修不好；2 连不上宿主机；3 共享目录本身没挂上
+HEAL_STATE="$HOME/.cache/claude-vm-hostrun"
+heal() {
+  local quiet=${1:-0} hostdirs="" rel i m l t hp list line cur vmdir name
+  local missing="" parents="" still tries skip="$HEAL_STATE/heal-skip"
+  # 共享根目录本身看不到：不是缓存问题（没挂载，或这个进程没有访问权限），这里修不了
+  if [ -n "$SHARE_ROOT" ] && ! ls "$SHARE_ROOT" >/dev/null 2>&1; then
+    [ "$quiet" = 1 ] || err "共享目录 $SHARE_ROOT 读不到（没挂上？）"
+    return 3
+  fi
+  # 要核对的宿主机目录：主目录下几个常用位置、额外的共享根目录、链接进来的 skill 所在的目录
+  if [ -n "$SHARE_ROOT" ]; then
+    for rel in ${HOSTRUN_HEAL_DIRS:-. code Desktop Documents .agents/skills .claude/skills}; do
+      if [ "$rel" = . ]; then hostdirs="$hostdirs$HOST_HOME
+"; else hostdirs="$hostdirs$HOST_HOME/$rel
+"; fi
+    done
+  fi
+  i=0
+  while [ $i -lt ${#SHARE_MAPS[@]} ]; do
+    m=${SHARE_MAPS[$i]}; i=$((i + 1)); hostdirs="$hostdirs/${m#*=/}
+"
+  done
+  for l in "$HOME"/.claude/skills/*; do
+    [ -L "$l" ] || continue
+    t=$(readlink "$l")
+    if hp=$(map_prefix "$(dirname "$t")"); then hostdirs="$hostdirs$hp
+"; fi
+  done
+  hostdirs=$(printf '%s' "$hostdirs" | sort -u)
+  [ -n "$hostdirs" ] || return 0
+  # 一次 ssh 取回这些目录在宿主机上的真实内容（每个目录最多 500 项）。
+  # 只看普通文件、目录和符号链接：套接字之类本来就不会出现在共享目录里；废纸篓受系统保护也看不到
+  list=$(printf '%s\n' "$hostdirs" | ssh -o BatchMode=yes "$HOST_ALIAS" 'while IFS= read -r d; do [ -d "$d" ] || continue; echo "D $d"; find "$d" -mindepth 1 -maxdepth 1 \( -type d -o -type f -o -type l \) ! -name .Trash 2>/dev/null | head -n 500 | sed "s|^.*/|N |"; done' 2>/dev/null) || return 2
+  [ -n "$list" ] || return 2
+  cur=""; vmdir=""
+  while IFS= read -r line; do
+    case "$line" in
+      "D "*)
+        cur=${line#D }; vmdir=$(to_vm "$cur") || vmdir=""
+        if [ -n "$vmdir" ] && [ ! -d "$vmdir" ]; then
+          missing="$missing$vmdir
+"; parents="$parents$(dirname "$cur")
+"
+        fi ;;
+      "N "*)
+        [ -n "$vmdir" ] || continue
+        name=${line#N }
+        if [ ! -e "$vmdir/$name" ] && [ ! -L "$vmdir/$name" ]; then
+          # 以前刷新过仍然看不到的（比如文件名编码两边不一致），不再反复处理
+          if [ -f "$skip" ] && grep -qxF -- "$vmdir/$name" "$skip"; then continue; fi
+          missing="$missing$vmdir/$name
+"; parents="$parents$cur
+"
+        fi ;;
+    esac
+  done <<EOF
+$list
+EOF
+  [ -n "$missing" ] || return 0
+  parents=$(printf '%s' "$parents" | sort -u)
+  # 在这些目录里各新建再删除一个临时目录（只建文件不够，实测要目录的增删才会让缓存失效）
+  printf '%s\n' "$parents" | ssh -o BatchMode=yes "$HOST_ALIAS" 'ds=""; while IFS= read -r d; do t="$d/.hostrun-refresh-$$"; mkdir "$t" 2>/dev/null && ds="$ds$t
+"; done; sleep 1; printf "%s" "$ds" | while IFS= read -r t; do rmdir "$t" 2>/dev/null; done' >/dev/null 2>&1 || return 2
+  # 缓存更新有一两秒延迟，最多等 10 秒
+  tries=0
+  while :; do
+    still=""
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      if [ ! -e "$line" ] && [ ! -L "$line" ]; then still="$still$line
+"; fi
+    done <<EOF
+$missing
+EOF
+    [ -z "$still" ] && break
+    tries=$((tries + 1)); [ $tries -ge 10 ] && break
+    sleep 1
+  done
+  n_missing=$(printf '%s' "$missing" | grep -c .)
+  if [ -z "$still" ]; then
+    echo "$(date '+%F %T') 共享目录缓存过期，已自动修复：$n_missing 项恢复可见（例如 $(printf '%s' "$missing" | head -n 1)）"
+    return 0
+  fi
+  mkdir -p "$HEAL_STATE"; printf '%s' "$still" >> "$skip"
+  echo "$(date '+%F %T') 共享目录有 $(printf '%s' "$still" | grep -c .) 项刷新后仍然看不到，以后不再重复处理：$(printf '%s' "$still" | head -n 3 | tr '\n' ' ')"
+  return 1
+}
+
 # 解析「任务名 [-T 秒]」
 name_and_timeout() {
   name="${1:-}"; valid_name "$name" || exit 1; shift
@@ -560,6 +654,18 @@ case "${1:-}" in
     shift; name="${1:-}"; valid_name "$name" || exit 1
     remote n kill "$name"
     exit $? ;;
+
+  --heal)
+    # 检查共享目录里有没有因为缓存过期而看不到的东西，有就自动刷新。-q：一切正常时不输出（给定时任务用）
+    q_flag=0; [ "${2:-}" = "-q" ] && q_flag=1
+    heal "$q_flag"; rc=$?
+    if [ $q_flag -eq 0 ]; then
+      case $rc in
+        0) echo "共享目录正常" ;;
+        2) err "连不上宿主机，没法核对" ;;
+      esac
+    fi
+    exit $rc ;;
 
   --refresh)
     # 共享目录的驱动有时会缓存过期的目录列表：宿主机上明明有的文件或目录，虚拟机里却看不到。

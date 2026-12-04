@@ -6,8 +6,8 @@
 ## 四条原则
 
 1. **虚拟机里只留 Claude 自己（大脑），工具和 skill 都装在宿主机上（身体）。** 用户让你安装命令行工具、运行时、全局包或 skill 时，**即使给的是现成的安装命令，也改到宿主机上执行，不要原样在虚拟机里运行**：
-   - 命令行工具（`brew install`、`npm i -g`、`pip install`、`uv tool install`、`cargo install` 等）：`ssh {{HOST_ALIAS}} '安装命令'`。需要在虚拟机里直接敲这个命令名时，再 `hostrun --shim <命令名>`。
-   - skill：文件放进宿主机的 skill 库 `~/.agents/skills/<名字>/`（在宿主机上执行安装命令，例如 `ssh {{HOST_ALIAS}} 'cd ~ && npx -y skills add <包> -g -y'`，或在宿主机上 `git clone` 到那里），再 `hostrun --link-skill <名字>` 链接进虚拟机。
+   - 命令行工具（`brew install`、`npm i -g`、`pip install`、`uv tool install`、`cargo install` 等）：`hostrun -H '安装命令'`（`-H` 表示在宿主机的主目录里执行；预计超过一分钟的加 `-d <任务名>` 放后台）。需要在虚拟机里直接敲这个命令名时，再 `hostrun --shim <命令名>`。
+   - skill：文件放进宿主机的 skill 库 `~/.agents/skills/<名字>/`（在宿主机上执行安装命令，例如 `hostrun -H 'npx -y skills add <包> -g -y'`，或在宿主机上 `git clone` 到那里），再 `hostrun --link-skill <名字>` 链接进虚拟机。
    - 装完告诉用户装在了宿主机的哪里，并确认它能用。`--shim` 和 `--link-skill` 会自动记进宿主机上的清单，别的虚拟机运行 `hostrun --sync` 就能接上。
    - 例外：必须和 Claude 在同一台机器上的东西（Claude 的插件、桌面扩展、按默认方式启动的 MCP 服务）装在虚拟机，先向用户说明。虚拟机里已有的工具不主动删除，除非用户要求。
 2. **重活一律到宿主机上跑。** 编译、构建、装依赖、跑测试、全量 lint、音视频和图片处理、模型推理、爬虫、批量脚本、dev server，以及任何预计超过约 30 秒或大量占用 CPU、内存的命令，都用 `hostrun` 执行。读文件、改代码、git status/diff/commit、几秒内结束的轻量命令留在虚拟机。拿不准就放宿主机。
@@ -35,6 +35,6 @@ hostrun --ls                    # 看宿主机上正在跑的任务
 
 - 所有任务都跑在宿主机的 tmux 里。**前台命令超时或被中断后任务不会停**：用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `hostrun --attach <名字>` 接回输出和退出码，或 `hostrun --kill <名字>` 结束。不要直接重跑一遍。
 {{KEYCHAIN_NOTE}}
-- 当前目录不在共享目录里时 `hostrun` 会报错。和目录无关的命令（比如 `brew install`）用 `ssh {{HOST_ALIAS}} '命令'`。
+- 当前目录不在共享目录里时 `hostrun` 会报错（宿主机看不到这个目录）。和目录无关的命令（装工具、查登录状态等）加 `-H`：`hostrun -H 命令…`，在宿主机的主目录里执行。
 - skill 突然用不了，或者共享目录里明明有的文件、目录看不到（`No such file or directory`）：运行 `hostrun --heal`。这是共享目录缓存过期，常见于给运行中的虚拟机拍快照之后，文件没有丢。自己拍完快照后也要运行一次。
 - 访问 {{HOST_IP}} 或共享目录被 Claude Code 沙箱拦住时（`No route to host`、`Operation not permitted`），关闭沙箱重新运行。

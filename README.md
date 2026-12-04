@@ -132,6 +132,7 @@ hostrun --clean                    # 删除已结束任务的日志
 hostrun --path ~/Desktop/code      # 把虚拟机路径换算成宿主机路径
 hostrun --fixperms 某目录          # 让共享目录里的文件对组可写，修复宿主机上的 Permission denied
 hostrun -t htop                    # 交互式命令：分配终端直接执行
+hostrun -H 'brew install jq'       # 和目录无关的命令：在宿主机的主目录里执行（当前目录不在共享目录里也能用）
 hostrun --shim ffmpeg              # 给宿主机上的 ffmpeg 建一个转发命令，之后在虚拟机里直接敲 ffmpeg
 hostrun --shims                    # 列出转发命令；--unshim 名字 删除
 hostrun --link-skill 名字          # 把宿主机 skill 库（~/.agents/skills）里的 skill 链接进虚拟机
@@ -142,7 +143,7 @@ hostrun --refresh 路径             # 同上，只刷新指定的路径
 
 - **前台命令被中断或超时后，任务不会停。** 用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `--attach` 接回，或 `--kill` 结束。在终端里按 Ctrl-C 则会同时结束宿主机上的任务。
 - 标准输入会转发给前台命令，所以 `hostrun 'bash -s' < 脚本.sh` 可以运行宿主机看不到的脚本。在 `while read` 循环里调用时加 `-n`。
-- 当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。和目录无关的命令可以用 `ssh host '命令'`。
+- 当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。和目录无关的命令加 `-H`，在宿主机的主目录里执行。
 - 任务的记录在宿主机的 `~/.cache/vmjobs/`：前台任务结束 10 分钟后自动清理，后台任务的日志保留 7 天。
 
 ## 大脑和身体：工具和 skill 装在哪里
@@ -162,7 +163,7 @@ hostrun --refresh 路径             # 同上，只刷新指定的路径
 | 任务日志 | `~/.cache/vmjobs` | 可以随时丢 |
 
 **命令行工具**
-1. 装在宿主机：`ssh host 'brew install xxx'`（`npm i -g`、`pip install` 等同理）。
+1. 装在宿主机：`hostrun -H 'brew install xxx'`（`npm i -g`、`pip install` 等同理）。`-H` 表示在宿主机的主目录里执行。
 2. 在虚拟机里建一个转发命令：`hostrun --shim xxx`。它是 `~/.local/bin/xxx` 里的一个小脚本，把调用原样转到宿主机上执行，输出和退出码原样返回。
 3. 之后虚拟机里的脚本和 skill 直接调用 `xxx` 就行。
 

@@ -21,6 +21,7 @@ usage() {
   cat <<'EOF'
 用法：
   hostrun [-C 目录] [-n] [--] 命令 [参数…]     在宿主机执行，输出和退出码原样返回（工作目录 = 当前目录换算后的宿主机路径）
+  hostrun -H [-d 任务名] 命令…                 在宿主机的主目录里执行（当前目录不在共享目录里、命令又和目录无关时用）
   hostrun [-C 目录] -d 任务名 [--] 命令…       后台执行，立刻返回；日志在宿主机 ~/.cache/vmjobs/任务名.log
   hostrun [-C 目录] -t [--] 命令…              分配终端直接执行（交互式命令用；连接断开命令就结束）
 
@@ -721,6 +722,8 @@ case "${1:-}" in
       if [ -f "$target" ] && is_shim "$target"; then
         rm -f -- "$target" && echo "已删除转发命令：${n}（也从清单里去掉了，其他虚拟机上已经建好的不受影响）"
         manifest_del shim "$n"
+      elif manifest_cat 2>/dev/null | grep -qx "shim $n"; then
+        manifest_del shim "$n" && echo "已从清单里去掉：${n}（这台虚拟机上本来就没有这个转发命令）"
       else
         err "没有名为 $n 的转发命令"; rc=1
       fi
@@ -760,6 +763,8 @@ case "${1:-}" in
       if [ -L "$dest" ]; then
         rm -f -- "$dest" && echo "已取消链接：${n}（宿主机上的文件还在；也从清单里去掉了）"
         manifest_del skill "$n"
+      elif manifest_cat 2>/dev/null | grep -q "^skill $n\( \|\$\)"; then
+        manifest_del skill "$n" && echo "已从清单里去掉：${n}（这台虚拟机上本来就没有它的链接）"
       else
         err "$n 不是链接进来的 skill"; rc=1
       fi
@@ -783,13 +788,13 @@ case "${1:-}" in
           case $? in
             0) s_new=$((s_new + 1)); echo "  + skill $n" ;;
             3) s_old=$((s_old + 1)) ;;
-            *) s_bad=$((s_bad + 1)) ;;
+            *) s_bad=$((s_bad + 1)); err "  清单里的 skill $n 没接上（宿主机路径 ${p}）。宿主机上已经没有它的话，用 hostrun --unlink-skill $n 从清单里去掉" ;;
           esac ;;
         shim)
           n=$rest
           if [ -f "$SHIM_DIR/$n" ] && is_shim "$SHIM_DIR/$n"; then h_old=$((h_old + 1))
           elif make_shim "$n"; then h_new=$((h_new + 1)); echo "  + 转发命令 $n"
-          else h_bad=$((h_bad + 1))
+          else h_bad=$((h_bad + 1)); err "  清单里的转发命令 $n 没建成。不再需要的话，用 hostrun --unshim $n 从清单里去掉"
           fi ;;
       esac
     done <<EOF
@@ -817,6 +822,7 @@ else
   while [ $# -gt 0 ]; do
     case "$1" in
       -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
+      -H) workdir="$HOST_HOME"; shift ;;
       -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
       -t) tty=1; shift ;;
       -n) stdin_mode=n; shift ;;
@@ -828,7 +834,8 @@ else
 
   if ! hdir=$(to_host "$workdir"); then
     err "工作目录不在共享目录里，宿主机看不到：$workdir"
-    err "请先 cd 到共享目录里的项目，或用 -C 指定一个共享路径 / 宿主机路径；和目录无关的命令可以用 ssh $HOST_ALIAS '命令'"
+    err "和目录无关的命令（装工具、查登录状态等）加 -H，在宿主机的主目录里执行：hostrun -H 命令…"
+    err "要在某个项目里执行：先 cd 到共享目录里的项目，或用 -C 指定一个共享路径 / 宿主机路径"
     exit 1
   fi
 

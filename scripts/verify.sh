@@ -75,6 +75,10 @@ OUT=$(printf '1\n2\n3\n' | while read -r x; do hostrun --ls >/dev/null 2>&1; hos
 # 5b. 转发命令：路径参数换算成宿主机路径；当前目录不在共享目录里时退回宿主机主目录
 OUT=$(cd / && hostrun --exec printf '%s|' "$TEST_VM/a b" "--out=$TEST_VM/x" 'echo hi; echo no' 2>&1)
 [ "$OUT" = "$TEST_HOST/a b|--out=$TEST_HOST/x|echo hi; echo no|" ] && pass "转发命令：路径参数自动换算，参数原样传递" || fail "转发命令的参数不对：$OUT"
+OUT=$(cd / && hostrun -H pwd 2>&1)
+[ "$OUT" = "$HOST_HOME" ] && pass "-H：当前目录不在共享目录里时，在宿主机主目录执行" || fail "-H 的工作目录不对：$OUT"
+(cd / && hostrun pwd) >/dev/null 2>&1
+[ $? -eq 1 ] && pass "不加 -H 时，在没共享的目录里拒绝执行" || fail "在没共享的目录里没有拒绝执行"
 OUT=$(cd / && hostrun --exec pwd 2>&1)
 [ "$OUT" = "$HOST_HOME" ] && pass "转发命令：不在共享目录里时在宿主机主目录执行" || fail "转发命令的工作目录不对：$OUT"
 

@@ -56,7 +56,7 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 | 一分钟内能跑完 | `hostrun 命令` |
 | 可能超过一分钟（构建、装依赖、测试、渲染） | `hostrun -d 名字 命令`，然后 `hostrun --wait 名字 -T 300` 分段等 |
 | 长期运行的服务（dev server） | `hostrun -d 名字 命令`，用 `--log` 看输出，用完 `--kill` |
-| 和目录无关的命令（`brew install`） | `ssh {{HOST_ALIAS}} '命令'` |
+| 和目录无关的命令（装工具、查登录状态） | `hostrun -H 命令`（在宿主机主目录里执行；耗时长的加 `-d 名字`） |
 | 交互式命令 | `hostrun -t 命令` |
 
 宿主机上的 dev server 要从虚拟机访问时，让它监听 0.0.0.0，在虚拟机里打开 `http://{{HOST_IP}}:端口`。
@@ -68,8 +68,8 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 用户给的安装指令，哪怕是可以直接复制运行的命令，也要改到宿主机上执行。
 
 **装命令行工具**（用户说「装一下 xxx」，或给了 `brew install xxx`、`npm i -g xxx` 这样的命令）：
-1. 在宿主机上装：`ssh {{HOST_ALIAS}} 'brew install xxx'`（`npm i -g`、`pip install`、`uv tool install`、`cargo install` 同理）。耗时长的用 `hostrun -d` 放后台。
-2. 确认装好：`ssh {{HOST_ALIAS}} 'command -v xxx && xxx --version'`。找不到的话重新运行 `bash "{{REPO}}/scripts/setup-vm.sh"` 刷新 PATH 快照。
+1. 在宿主机上装：`hostrun -H 'brew install xxx'`（`npm i -g`、`pip install`、`uv tool install`、`cargo install` 同理）。耗时长的用 `hostrun -H -d 任务名 'brew install xxx'` 放后台，再 `hostrun --wait 任务名 -T 300`。
+2. 确认装好：`hostrun -H 'command -v xxx && xxx --version'`。找不到的话重新运行 `bash "{{REPO}}/scripts/setup-vm.sh"` 刷新 PATH 快照。
 3. 需要在虚拟机里直接敲 `xxx` 调用时（比如某个 skill 的脚本里写死了这个命令名）：`hostrun --shim xxx`。之后 `xxx 参数…` 会在宿主机上执行，输出和退出码原样返回。
 4. 告诉用户：装在宿主机上，路径是什么，虚拟机里怎么调用。
 
@@ -82,8 +82,8 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 
 **装 skill**（用户说「装一个 skill」，或给了 `npx skills add …`、一个 GitHub 地址、一个压缩包）：
 1. 让文件落在宿主机的 skill 库 `~/.agents/skills/<名字>/`。这是宿主机上所有 AI 工具共用的一份，Claude、Codex 等都从这里链接。
-   - 用安装器：`ssh {{HOST_ALIAS}} 'cd ~ && npx -y skills add <包或地址> -g -y'`（`-g` 装到全局库，`-y` 免确认；安装器有别的提问时看它的 `--help`）。
-   - 用 git：`ssh {{HOST_ALIAS}} 'git clone <地址> ~/.agents/skills/<名字>'`。
+   - 用安装器：`hostrun -H 'npx -y skills add <包或地址> -g -y'`（`-g` 装到全局库，`-y` 免确认；只装仓库里的某一个加 `-s <skill 名>`，先看有哪些用 `-l`）。实测它会把文件放进 `~/.agents/skills/<名字>/`，并给宿主机上的各个 AI 工具建好链接。
+   - 用 git：`hostrun -H 'git clone <地址> ~/.agents/skills/<名字>'`。
    - 用户给的是文件或压缩包：放到共享目录里，再在宿主机上解压或移动到 `~/.agents/skills/<名字>/`。
 2. `hostrun --link-skill <名字>`：在虚拟机的 `~/.claude/skills/` 里建一个指向它的符号链接，并记进清单。新开的会话里生效（当前会话的技能列表通常也会自动刷新）。
 3. 确认：`head -5 ~/.claude/skills/<名字>/SKILL.md` 读得到。
@@ -140,7 +140,7 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 
 | 现象 | 原因和处理 |
 |---|---|
-| `hostrun: 工作目录不在共享目录里` | 先 `cd` 到共享目录里的项目，或用 `-C` 指定；和目录无关的命令用 `ssh {{HOST_ALIAS}}` |
+| `hostrun: 工作目录不在共享目录里` | 和目录无关的命令加 `-H`；要在项目里执行就先 `cd` 到共享目录里的项目，或用 `-C` 指定 |
 | `hostrun: 连不上宿主机` | 宿主机睡眠、关闭了远程登录，或虚拟机网络变了。告诉用户；网络变了就重新运行 `setup-vm.sh`。不要改在虚拟机里跑重活 |
 | `No route to host`、`Operation not permitted` | Claude Code 沙箱拦截了对宿主机或共享目录的访问，关闭沙箱重新运行 |
 | 前台命令超时了 | 任务还在跑：`hostrun --ls` → `--attach` 或 `--wait` |

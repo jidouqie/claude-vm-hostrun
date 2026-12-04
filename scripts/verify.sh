@@ -122,6 +122,23 @@ if [ "${KEYCHAIN:-off}" = on ]; then
   fi
 fi
 
+# 10. 清单里的 skill 和转发命令都接上了，链接进来的 skill 都读得到
+if SYNC_OUT=$(hostrun --sync 2>&1); then
+  pass "清单已同步：$(printf '%s\n' "$SYNC_OUT" | tail -n 1)"
+else
+  fail "清单里有没接上的项：$(printf '%s\n' "$SYNC_OUT" | tail -n 3 | tr '\n' ' ')"
+fi
+BROKEN=""
+for l in "$HOME"/.claude/skills/*; do
+  [ -L "$l" ] || continue
+  [ -r "$l/SKILL.md" ] || BROKEN="$BROKEN $(basename "$l")"
+done
+if [ -z "$BROKEN" ]; then
+  pass "链接进来的 skill 都读得到"
+else
+  fail "这些 skill 的链接读不到（共享目录缓存过期的话运行 hostrun --refresh <路径>）：$BROKEN"
+fi
+
 # 清理测试留下的东西（目录名和任务名都带本进程号，不会碰到别的文件）
 cd / || true
 [ -n "$TEST_VM" ] && [ -d "$TEST_VM/$D" ] && rm -rf "${TEST_VM:?}/${D:?}"

@@ -32,12 +32,16 @@ usage() {
   hostrun --clean                              删除所有已结束任务的日志
   hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持符号链接和 Finder 替身）
   hostrun --fixperms 路径…                     让共享目录里的文件对组可写，修复宿主机上 Permission denied
+  hostrun --refresh 路径…                      宿主机上有、虚拟机里却看不到的共享文件：刷新共享目录的缓存
 
 工具和 skill 都装在宿主机上，虚拟机里只做转发：
   hostrun --shim 命令名…                       给宿主机上的命令建一个转发命令（放在 ~/.local/bin），之后在虚拟机里像本地命令一样用
   hostrun --unshim 命令名…                     删除转发命令
   hostrun --shims                              列出已有的转发命令
-  hostrun --link-skill 名字…                   把宿主机 ~/.claude/skills/ 里的 skill 链接进虚拟机，让这里的 Claude 能加载
+  hostrun --link-skill 名字或路径…             把宿主机 skill 库（~/.agents/skills）里的 skill 链接进虚拟机，让这里的 Claude 能加载
+  hostrun --unlink-skill 名字…                 取消链接（宿主机上的文件不动）
+  hostrun --sync                               照宿主机上的清单接上所有 skill 和转发命令（新虚拟机、或别的虚拟机加了新东西之后运行）
+  hostrun --manifest                           查看清单
 
 前台命令被中断或超时后，任务不会停：用 --ls 找到它（名字是 fg- 开头），再 --attach 接回或 --kill 结束。
 在终端里按 Ctrl-C 会同时结束宿主机上的任务。
@@ -412,6 +416,80 @@ warn_local() {
   return 0
 }
 
+# 建一个转发命令。返回 0 成功，1 失败
+make_shim() {
+  local n=$1 target found
+  valid_tool "$n" || return 1
+  target="$SHIM_DIR/$n"
+  mkdir -p "$SHIM_DIR"
+  if [ -e "$target" ] && ! is_shim "$target"; then
+    err "$target 已经存在，而且不是转发命令，没有覆盖它"; return 1
+  fi
+  # shellcheck disable=SC2029
+  if ! ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"; then
+    err "宿主机上找不到命令 ${n}（先在宿主机上装好；刚装的话重新运行 setup-vm.sh 刷新 PATH）"; return 1
+  fi
+  printf '%s\n' '#!/bin/bash' "$SHIM_MARK" \
+    "# $n 装在宿主机上，这里只负责转发。删除：hostrun --unshim $n" \
+    "exec \"\$HOME/.local/bin/hostrun\" --exec $(q "$n") \"\$@\"" > "$target"
+  chmod +x "$target"
+  found=$(command -v "$n" 2>/dev/null)
+  if [ -n "$found" ] && [ "$found" != "$target" ]; then
+    err "注意：虚拟机里还有另一个 ${n}（${found}）排在前面，转发命令暂时不会生效。卸载虚拟机里的那一份后才会用到宿主机的"
+  fi
+  return 0
+}
+
+# ---------- skill 链接 ----------
+# skill 的文件放在宿主机上（默认的库是 ~/.agents/skills，Claude、Codex 等都从那里链接），
+# 虚拟机的 ~/.claude/skills/ 里只放指向它的符号链接。
+# 参数是名字（到宿主机的 skill 库里找）或 skill 目录的路径。
+# 结果放在 LINK_NAME、LINK_HOST；返回 0 新建了链接，3 已经链接过，1 失败
+LINK_NAME=""; LINK_HOST=""
+link_skill() {
+  local arg=$1 base src dest
+  LINK_NAME=""; LINK_HOST=""
+  case "$arg" in
+    */*)
+      LINK_HOST=$(to_host "$arg") || { err "宿主机看不到这个路径：$arg"; return 1; }
+      LINK_NAME=$(basename "$LINK_HOST") ;;
+    *)
+      valid_tool "$arg" || return 1
+      LINK_NAME=$arg
+      for base in "$HOST_HOME/.agents/skills" "$HOST_HOME/.claude/skills"; do
+        if src=$(to_vm "$base/$arg") && [ -f "$src/SKILL.md" ]; then LINK_HOST="$base/$arg"; break; fi
+      done
+      if [ -z "$LINK_HOST" ]; then
+        err "宿主机的 skill 库里没有 ${arg}（找过 ~/.agents/skills 和 ~/.claude/skills；目录里要有 SKILL.md，并且要共享进虚拟机）"
+        return 1
+      fi ;;
+  esac
+  valid_tool "$LINK_NAME" || return 1
+  src=$(to_vm "$LINK_HOST") || { err "${LINK_HOST} 没有共享进虚拟机，没法链接"; return 1; }
+  [ -f "$src/SKILL.md" ] || { err "这不是一个 skill 目录（没有 SKILL.md）：$src"; return 1; }
+  dest="$HOME/.claude/skills/$LINK_NAME"
+  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then return 3; fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then err "虚拟机里已经有 ${dest}，没有覆盖它"; return 1; fi
+  mkdir -p "$HOME/.claude/skills" && ln -s "$src" "$dest"
+}
+
+# ---------- 清单（manifest）----------
+# 存在宿主机的 ~/.config/claude-vm-hostrun/manifest，记录「身体」上有哪些 skill 和转发命令。
+# 每台虚拟机用 hostrun --sync 照着它接上。一行一条：「skill 名字 宿主机路径」或「shim 命令名」
+manifest_run() {
+  # shellcheck disable=SC2029
+  ssh -n "$HOST_ALIAS" "d=\$HOME/.config/claude-vm-hostrun; f=\$d/manifest; mkdir -p \"\$d\" && touch \"\$f\" && $1"
+}
+# manifest_set 类型 名字 [宿主机路径]：去掉同类型同名的旧行，再追加一行
+manifest_set() {
+  local line="$1 $2${3:+ $3}"
+  manifest_run "{ awk -v k=$(q "$1") -v n=$(q "$2") '!(\$1==k && \$2==n)' \"\$f\"; printf '%s\\n' $(q "$line"); } > \"\$f.tmp\" && mv \"\$f.tmp\" \"\$f\""
+}
+manifest_del() {
+  manifest_run "awk -v k=$(q "$1") -v n=$(q "$2") '!(\$1==k && \$2==n)' \"\$f\" > \"\$f.tmp\" && mv \"\$f.tmp\" \"\$f\""
+}
+manifest_cat() { manifest_run "cat \"\$f\""; }
+
 # 解析「任务名 [-T 秒]」
 name_and_timeout() {
   name="${1:-}"; valid_name "$name" || exit 1; shift
@@ -483,28 +561,39 @@ case "${1:-}" in
     remote n kill "$name"
     exit $? ;;
 
+  --refresh)
+    # 共享目录的驱动有时会缓存过期的目录列表：宿主机上明明有的文件或目录，虚拟机里却看不到。
+    # 在宿主机上对它所在的目录做一次改动（建一个临时文件再删掉），虚拟机的缓存就会刷新
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    rc=0
+    for a in "$@"; do
+      case "$a" in /*) p="$a" ;; *) p="$PWD/$a" ;; esac
+      p=${p%/}
+      # 给的是一个符号链接（比如链接进来的 skill）：刷新它指向的位置
+      if [ -L "$p" ]; then case "$(readlink "$p")" in /*) p=$(readlink "$p") ;; esac; fi
+      if ! hp=$(map_prefix "$p") && ! hp=$(to_host "$p"); then err "这个路径不在共享目录里：$a"; rc=1; continue; fi
+      # shellcheck disable=SC2029
+      st=$(ssh -n "$HOST_ALIAS" "p=$(q "$hp"); [ -e \"\$p\" ] && echo exists || echo missing; while [ ! -d \"\$p\" ] && [ \"\$p\" != / ]; do p=\$(dirname \"\$p\"); done; for d in \"\$p\" \"\$(dirname \"\$p\")\"; do t=\"\$d/.hostrun-refresh-\$\$\"; touch \"\$t\" 2>/dev/null && unlink \"\$t\"; done")
+      if [ "$st" = missing ]; then
+        err "宿主机上也没有这个路径：$hp"; rc=1
+      elif [ -e "$p" ]; then
+        echo "已刷新，现在看得到：$p"
+      else
+        err "已刷新，但虚拟机里还是看不到：${p}（等几秒再试；还不行就重启虚拟机）"; rc=1
+      fi
+    done
+    exit $rc ;;
+
   --shim)
     # 给装在宿主机上的命令建一个转发命令：虚拟机里像本地命令一样调用，实际在宿主机上执行
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
-    mkdir -p "$SHIM_DIR"; rc=0
+    rc=0
     for n in "$@"; do
-      valid_tool "$n" || { rc=1; continue; }
-      target="$SHIM_DIR/$n"
-      if [ -e "$target" ] && ! is_shim "$target"; then
-        err "$target 已经存在，而且不是转发命令，没有覆盖它"; rc=1; continue
-      fi
-      # shellcheck disable=SC2029
-      if ! ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"; then
-        err "宿主机上找不到命令 ${n}（先在宿主机上装好；刚装的话重新运行 setup-vm.sh 刷新 PATH）"; rc=1; continue
-      fi
-      printf '%s\n' '#!/bin/bash' "$SHIM_MARK" \
-        "# $n 装在宿主机上，这里只负责转发。删除：hostrun --unshim $n" \
-        "exec \"\$HOME/.local/bin/hostrun\" --exec $(q "$n") \"\$@\"" > "$target"
-      chmod +x "$target"
-      echo "已创建转发命令：$n → 宿主机"
-      found=$(command -v "$n" 2>/dev/null)
-      if [ -n "$found" ] && [ "$found" != "$target" ]; then
-        err "注意：虚拟机里还有另一个 ${n}（${found}）排在前面，转发命令暂时不会生效。卸载虚拟机里的那一份后才会用到宿主机的"
+      if make_shim "$n"; then
+        echo "已创建转发命令：$n → 宿主机"
+        manifest_set shim "$n" || err "提醒：没能把 $n 记进宿主机上的清单"
+      else
+        rc=1
       fi
     done
     exit $rc ;;
@@ -516,7 +605,8 @@ case "${1:-}" in
       valid_tool "$n" || { rc=1; continue; }
       target="$SHIM_DIR/$n"
       if [ -f "$target" ] && is_shim "$target"; then
-        rm -f -- "$target" && echo "已删除转发命令：$n"
+        rm -f -- "$target" && echo "已删除转发命令：${n}（也从清单里去掉了，其他虚拟机上已经建好的不受影响）"
+        manifest_del shim "$n"
       else
         err "没有名为 $n 的转发命令"; rc=1
       fi
@@ -527,33 +617,73 @@ case "${1:-}" in
     n=0
     for f in "$SHIM_DIR"/*; do
       [ -f "$f" ] && is_shim "$f" || continue
-      echo "$(basename "$f")"; n=$((n + 1))
+      basename "$f"; n=$((n + 1))
     done
     [ $n -gt 0 ] || echo "（还没有转发命令）"
     exit 0 ;;
 
   --link-skill)
-    # skill 的文件装在宿主机的 ~/.claude/skills/ 里；这里建一个符号链接，让虚拟机里的 Claude 能加载它
+    # skill 的文件放在宿主机的 skill 库（~/.agents/skills）里；这里建一个符号链接，让虚拟机里的 Claude 能加载它
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    rc=0
+    for a in "$@"; do
+      link_skill "$a"
+      case $? in
+        0) echo "已链接 skill：$LINK_NAME → ${LINK_HOST}（新开的会话里生效）" ;;
+        3) echo "已经链接过：$LINK_NAME" ;;
+        *) rc=1; continue ;;
+      esac
+      manifest_set skill "$LINK_NAME" "$LINK_HOST" || err "提醒：没能把 $LINK_NAME 记进宿主机上的清单"
+    done
+    exit $rc ;;
+
+  --unlink-skill)
     shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
     rc=0
     for n in "$@"; do
       valid_tool "$n" || { rc=1; continue; }
-      if ! src=$(to_vm "$HOST_HOME/.claude/skills/$n"); then
-        err "宿主机的 ~/.claude/skills 没有共享进虚拟机，没法链接 $n"; rc=1; continue
-      fi
-      if [ ! -f "$src/SKILL.md" ]; then
-        err "宿主机上没有这个 skill：$HOST_HOME/.claude/skills/${n}（要有 SKILL.md）"; rc=1; continue
-      fi
       dest="$HOME/.claude/skills/$n"
-      if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
-        echo "已经链接过：$n"; continue
+      if [ -L "$dest" ]; then
+        rm -f -- "$dest" && echo "已取消链接：${n}（宿主机上的文件还在；也从清单里去掉了）"
+        manifest_del skill "$n"
+      else
+        err "$n 不是链接进来的 skill"; rc=1
       fi
-      if [ -e "$dest" ] || [ -L "$dest" ]; then
-        err "虚拟机里已经有 ${dest}，没有覆盖它"; rc=1; continue
-      fi
-      mkdir -p "$HOME/.claude/skills" && ln -s "$src" "$dest" && echo "已链接 skill：$n → ${src}（新开的会话里生效）"
     done
     exit $rc ;;
+
+  --manifest)
+    manifest_cat
+    exit $? ;;
+
+  --sync)
+    # 照宿主机上的清单，把这台虚拟机接上：链接 skill、建转发命令。可以重复运行
+    M=$(manifest_cat) || { err "读不到宿主机上的清单"; check_unreachable; exit 1; }
+    s_new=0; s_old=0; s_bad=0; h_new=0; h_old=0; h_bad=0
+    while IFS= read -r line; do
+      kind=${line%% *}; rest=${line#* }
+      case "$kind" in
+        skill)
+          n=${rest%% *}; p=${rest#* }; [ "$p" = "$rest" ] && p=$n
+          link_skill "$p"
+          case $? in
+            0) s_new=$((s_new + 1)); echo "  + skill $n" ;;
+            3) s_old=$((s_old + 1)) ;;
+            *) s_bad=$((s_bad + 1)) ;;
+          esac ;;
+        shim)
+          n=$rest
+          if [ -f "$SHIM_DIR/$n" ] && is_shim "$SHIM_DIR/$n"; then h_old=$((h_old + 1))
+          elif make_shim "$n"; then h_new=$((h_new + 1)); echo "  + 转发命令 $n"
+          else h_bad=$((h_bad + 1))
+          fi ;;
+      esac
+    done <<EOF
+$M
+EOF
+    echo "skill：新链接 ${s_new} 个，已有 ${s_old} 个，失败 ${s_bad} 个；转发命令：新建 ${h_new} 个，已有 ${h_old} 个，失败 ${h_bad} 个"
+    [ $((s_bad + h_bad)) -eq 0 ]
+    exit $? ;;
 
   --exec) shift; exec_mode=1 ;;
 
@@ -613,7 +743,9 @@ if [ -n "$detach" ]; then
 fi
 
 # 前台：任务在宿主机的 tmux 里跑，这里只是跟着输出
-name="${HOSTRUN_FG_NAME:-fg-$(date +%H%M%S)-$$}"
+# 名字里带上这台虚拟机的标记：多台虚拟机共用一台宿主机时不会重名，--ls 里也一眼能看出是谁的
+VM_TAG=$(printf '%s' "$VM_NAME" | tr -cd 'A-Za-z0-9' | cut -c1-10)
+name="${HOSTRUN_FG_NAME:-fg-${VM_TAG:-vm}-$(date +%H%M%S)-$$}"
 valid_name "$name" || exit 1
 SSH_PID=""
 on_int() {

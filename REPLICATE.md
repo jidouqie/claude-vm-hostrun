@@ -1,5 +1,7 @@
 # 复刻指南（写给虚拟机里的 Claude）
 
+> 宿主机已经配好过这套方案、现在只是要接一台新虚拟机：看更短的 [NEW-VM.md](NEW-VM.md)。这份文档是第一次搭建时用的详细步骤。
+
 目标：让这台虚拟机里的 Claude，把耗时、吃 CPU、占内存的工作通过 SSH 交给物理宿主机执行，自己只负责读代码、改代码这类轻量工作。
 做完后，`~/.claude/CLAUDE.md` 里会有一段核心规则，`~/.claude/skills/` 里会多一个 `claude-vm-hostrun` skill，以后每个会话都会遵守。
 
@@ -48,11 +50,22 @@ bash "$REPO/scripts/setup-vm.sh"
 2. 把 `hostrun` 装到虚拟机的 `~/.local/bin`。
 3. 在虚拟机的 `~/.zshenv` 里设置 `umask 002`。原因是虚拟机在共享目录里新建的文件到了宿主机上归 root 所有，必须对组可写，宿主机用户才能继续读写。
 4. 用 `templates/` 里的模板生成核心规则和 skill，分别写进虚拟机的 `~/.claude/CLAUDE.md`（只改动带标记的那一段）和 `~/.claude/skills/claude-vm-hostrun/SKILL.md`。
-5. 运行 `verify.sh` 做端到端自检。
+5. 照宿主机上的清单运行 `hostrun --sync`，把以前链接过的 skill、建过的转发命令接上（第一次搭建时清单是空的）。
+6. 运行 `verify.sh` 做端到端自检。
 
 如果输出里提示还没设置 launchd 的 umask，请用户在虚拟机终端里运行 `sudo launchctl config user umask 002` 并重启虚拟机。这条命令需要虚拟机密码，**由用户本人执行**。不做这一步的话，Claude 桌面版用文件工具新建的文件，宿主机将改不了。
 
 如果脚本报「标记不成对」：某个配置文件里的 claude-vm-hostrun 标记被改坏了。脚本为了不误删内容，没有动那个文件。看一下那个文件，删掉残留的标记行（先告诉用户），再重跑。
+
+## 2.4 把虚拟机里已有的 skill 搬到宿主机（问用户）
+
+这套方案里 skill 放在宿主机的 skill 库（`~/.agents/skills`），虚拟机里只放链接。先预览：
+
+```bash
+bash "$REPO/scripts/migrate-skills.sh"
+```
+
+把预览结果告诉用户，同意后加 `--apply` 执行。它会先备份宿主机的 skill 库，虚拟机里原来的目录移到废纸篓。
 
 ## 2.5 钥匙串（问用户）
 

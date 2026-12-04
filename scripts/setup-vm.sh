@@ -18,6 +18,7 @@ HOST_USER=""
 SHARE_ROOT=""; SHARE_SET=0
 MAPS=(); MAPS_SET=0
 KEYCHAIN=""
+VM_NAME_ARG=""
 WRITE_CLAUDE_MD=1
 FORCE=0
 
@@ -33,6 +34,8 @@ usage() {
   --map VM=HOST      额外的共享目录：虚拟机路径=宿主机路径，可以写多次。
                      例如只共享了 code 目录：--share '' --map "/Volumes/My Shared Files/code=/Users/me/code"
   --clear-maps       清掉以前用 --map 设置的额外共享目录
+  --vm-name NAME     这台虚拟机的名字，默认用系统的主机名。多台虚拟机共用一台宿主机时，
+                     给每台起不同的名字（从同一个镜像克隆出来的虚拟机主机名是一样的）
   --keychain on|off  让 hostrun 的任务能读宿主机的钥匙串（gh、lark-cli 等的登录状态）。
                      做法是让任务用的 tmux 服务运行在宿主机的桌面登录会话里。
                      默认不启用；设置过一次之后会记住，不写这个参数时沿用上次
@@ -60,6 +63,10 @@ while [ $# -gt 0 ]; do
       case "$2" in /*=/*) ;; *) die 1 "--map 的格式是 虚拟机路径=宿主机路径，两边都要是绝对路径：$2" ;; esac
       MAPS[${#MAPS[@]}]="$2"; MAPS_SET=1; shift 2 ;;
     --clear-maps) MAPS=(); MAPS_SET=1; shift ;;
+    --vm-name)
+      need "$@"
+      case "$2" in ""|*[!A-Za-z0-9_-]*) die 1 "--vm-name 只能包含字母、数字、_ 和 -：$2" ;; esac
+      VM_NAME_ARG="$2"; shift 2 ;;
     --keychain)
       need "$@"
       case "$2" in on|off) KEYCHAIN="$2" ;; *) die 1 "--keychain 后面要写 on 或 off：$2" ;; esac
@@ -72,14 +79,14 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------- 沿用上一次的设置
-P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=(); P_KEYCHAIN=""
+P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=(); P_KEYCHAIN=""; P_VM_NAME=""
 load_prev() {
   local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME="" KEYCHAIN=""
   local SHARE_MAPS
   SHARE_MAPS=()
   # shellcheck disable=SC1091
   . "$CONF_DIR/env" || return 1
-  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT; P_KEYCHAIN=$KEYCHAIN
+  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT; P_KEYCHAIN=$KEYCHAIN; P_VM_NAME=$VM_NAME
   P_MAPS=( ${SHARE_MAPS[@]+"${SHARE_MAPS[@]}"} )
 }
 [ -f "$CONF_DIR/env" ] && load_prev
@@ -173,7 +180,8 @@ ok "宿主机用户名${HOST_USER_FROM:+（${HOST_USER_FROM}）}：$HOST_USER"
 step "SSH 密钥与别名"
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 KEY="$HOME/.ssh/id_${ALIAS}"
-VM_NAME=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
+VM_NAME=${VM_NAME_ARG:-${P_VM_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}}
+ok "这台虚拟机的名字：$VM_NAME"
 if [ -f "$KEY" ]; then
   ok "沿用已有密钥 $KEY"
 else
@@ -357,6 +365,14 @@ if [ $WRITE_CLAUDE_MD -eq 1 ]; then
   ok "skill 已安装：$SKILL_DIR/SKILL.md"
 fi
 
+# ---------------------------------------------------------------- 9b. 照清单接上 skill 和转发命令
+# 清单在宿主机上（~/.config/claude-vm-hostrun/manifest），记录这副「身体」上有哪些 skill 和转发命令。
+# 新虚拟机第一次运行到这里，就会把它们全部接上
+step "照宿主机上的清单接上 skill 和转发命令"
+SYNC_FAILED=0
+PATH="$HOME/.local/bin:$PATH" "$HOME/.local/bin/hostrun" --sync 2>&1 | sed 's/^/   /'
+[ "${PIPESTATUS[0]}" -eq 0 ] || SYNC_FAILED=1
+
 # ---------------------------------------------------------------- 10. 自检
 step "端到端自检"
 PATH="$HOME/.local/bin:$PATH" bash "$SCRIPT_DIR/verify.sh" || exit 1
@@ -366,5 +382,8 @@ if [ $NEED_LAUNCHD_UMASK -eq 1 ]; then
   printf '还差一步：在虚拟机终端运行 sudo launchctl config user umask 002，然后重启虚拟机。\n'
 elif [ $NEED_LAUNCHD_UMASK -eq 2 ]; then
   printf '还差一步：重启虚拟机，让图形界面 App 的 umask 002 生效。\n'
+fi
+if [ $SYNC_FAILED -eq 1 ]; then
+  printf '提醒：清单里有几项没接上，见上面「照宿主机上的清单」那一步的提示。\n'
 fi
 printf '建议现在给虚拟机拍一个快照，作为干净的基线。\n'

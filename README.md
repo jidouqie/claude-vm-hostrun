@@ -34,7 +34,7 @@
 - **任务不会因为断线或超时丢掉。** 所有任务都跑在宿主机的 tmux 里，前台模式只是跟着看输出。本地被中断、Claude 的命令工具超时、SSH 断开，任务都继续运行，可以用 `hostrun --ls` 找到、用 `--attach` 接回输出和退出码。
 - **可以用宿主机钥匙串里的登录状态（可选）。** 打开 `--keychain on` 后，任务用的 tmux 服务运行在宿主机的桌面登录会话里，`gh`、`lark-cli` 这类把凭据存在钥匙串里的工具，通过 `hostrun` 也能正常用。不需要保存或输入任何密码。
 - **SSH 下的环境和终端里一致。** 配置时把宿主机终端里的 PATH 和环境变量（Homebrew 镜像、conda、LANG 等）存一份快照，通过 SSH 执行的命令也能用上。
-- **工具和 skill 都装在宿主机上。** 虚拟机里只留 Claude 自己。命令行工具装在宿主机，需要时用 `hostrun --shim` 建一个转发命令，在虚拟机里像本地命令一样调用；skill 的文件也装在宿主机，用 `hostrun --link-skill` 链接进虚拟机。
+- **工具和 skill 都装在宿主机上：只换大脑，身体不变。** 虚拟机里只留 Claude 自己。命令行工具装在宿主机，用 `hostrun --shim` 建转发命令；skill 放在宿主机的 skill 库，用 `hostrun --link-skill` 链接进虚拟机。宿主机上有一份清单，新虚拟机运行配置脚本时照着它一次接上全部 skill 和转发命令。
 - **规则让 Claude 自己判断。** 配置脚本往虚拟机的 `~/.claude/CLAUDE.md` 写一小段核心规则（哪些操作交给宿主机、宿主机上的事自己做），并安装一个按需加载的 skill，里面是详细用法和排错。之后这台虚拟机上的每个 Claude 会话都会自动遵守。
 - **新虚拟机可以一键复刻。** 运行一次 `setup-vm.sh` 就能配好，也可以把 `REPLICATE.md` 交给虚拟机里的 Claude，让它照着配。整个过程只有「把公钥装到宿主机」和「设置 umask」需要人手动操作。
 
@@ -134,7 +134,9 @@ hostrun --fixperms 某目录          # 让共享目录里的文件对组可写�
 hostrun -t htop                    # 交互式命令：分配终端直接执行
 hostrun --shim ffmpeg              # 给宿主机上的 ffmpeg 建一个转发命令，之后在虚拟机里直接敲 ffmpeg
 hostrun --shims                    # 列出转发命令；--unshim 名字 删除
-hostrun --link-skill 名字          # 把宿主机 ~/.claude/skills/ 里的 skill 链接进虚拟机
+hostrun --link-skill 名字          # 把宿主机 skill 库（~/.agents/skills）里的 skill 链接进虚拟机
+hostrun --sync                     # 照宿主机上的清单接上全部 skill 和转发命令
+hostrun --refresh 路径             # 宿主机上有、虚拟机里看不到的共享文件：刷新缓存
 ```
 
 - **前台命令被中断或超时后，任务不会停。** 用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `--attach` 接回，或 `--kill` 结束。在终端里按 Ctrl-C 则会同时结束宿主机上的任务。
@@ -142,9 +144,21 @@ hostrun --link-skill 名字          # 把宿主机 ~/.claude/skills/ 里的 ski
 - 当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。和目录无关的命令可以用 `ssh host '命令'`。
 - 任务的记录在宿主机的 `~/.cache/vmjobs/`：前台任务结束 10 分钟后自动清理，后台任务的日志保留 7 天。
 
-## 工具和 skill 装在哪里
+## 大脑和身体：工具和 skill 装在哪里
 
-原则：**虚拟机里只留 Claude 自己，工具和 skill 都装在宿主机上，使用也在宿主机上。** 这样虚拟机保持干净，回滚快照也不会丢工具；同一份工具，宿主机上的你和虚拟机里的 Claude 都能用。
+原则：**虚拟机里只留 Claude 自己（大脑），工具和 skill 都装在宿主机上（身体）。** 这样换一台虚拟机、换一个 Claude，甚至同时开几台虚拟机各跑一个 Claude，接上的都是同一副身体。新虚拟机怎么接上，见 [NEW-VM.md](NEW-VM.md)。
+
+为什么 skill 也放宿主机，而不是「skill 是 Claude 的能力，所以放虚拟机」：Claude 用 skill 只要求读得到，不要求文件存在哪。划分的标准应该是「丢了可惜」还是「随时可以重来」。虚拟机是随时可以回滚、重建的那一边，自己写的 skill 是资产，不该只存在那里。放宿主机还有两个好处：多台虚拟机共用一份，不会各自漂移；skill 自带的重型脚本，宿主机可以原地运行。
+
+**数据放在宿主机的这些位置：**
+
+| 数据 | 位置 | 说明 |
+|---|---|---|
+| skill | `~/.agents/skills/` | 宿主机上各种 AI 工具共用的 skill 库，Claude、Codex 等都从这里链接。虚拟机的 `~/.claude/skills/` 里只有指向它的符号链接 |
+| 清单 | `~/.config/claude-vm-hostrun/manifest` | 记录链接了哪些 skill、建了哪些转发命令。新虚拟机照着它一次接上 |
+| 命令行工具 | brew、npm 等的默认位置 | 不搬动 |
+| 项目 | `~/code` 等 | 本来就在宿主机 |
+| 任务日志 | `~/.cache/vmjobs` | 可以随时丢 |
 
 **命令行工具**
 1. 装在宿主机：`ssh host 'brew install xxx'`（`npm i -g`、`pip install` 等同理）。
@@ -154,15 +168,27 @@ hostrun --link-skill 名字          # 把宿主机 ~/.claude/skills/ 里的 ski
 转发命令会做两件事：当前目录在共享目录里时，在宿主机对应的目录里执行，否则在宿主机主目录里执行；参数里指向共享目录的绝对路径会自动换成宿主机路径。指向虚拟机本地文件的参数宿主机看不到，会给出提醒。
 
 **skill**
-1. 在宿主机上安装，让文件落在宿主机的 `~/.claude/skills/<名字>/`。
-2. `hostrun --link-skill <名字>` 在虚拟机的 `~/.claude/skills/` 里建一个符号链接。Claude 运行在虚拟机里，要通过这个链接才能加载它。
-3. skill 自带的脚本本来就在共享目录里，宿主机能直接运行。
+1. 在宿主机上安装，让文件落在 `~/.agents/skills/<名字>/`。
+2. `hostrun --link-skill <名字>` 在虚拟机的 `~/.claude/skills/` 里建一个符号链接，并记进清单。
+3. skill 自带的脚本就在共享目录里，用 `hostrun` 在宿主机上原地运行。
 
-**做不到的情况**
-- 登录凭据存在宿主机钥匙串里的工具，通过 SSH 用不了。把虚拟机里的那一份卸载之前，先确认宿主机上的那份通过 SSH 能正常工作。
-- 必须和 Claude 在同一台机器上的东西（Claude 应用的插件、默认方式启动的 MCP 服务）仍然在虚拟机里。
+虚拟机里已经有的 skill，用 `scripts/migrate-skills.sh` 搬到宿主机：默认只预览，加 `--apply` 执行。执行前会备份宿主机的 skill 库，虚拟机里原来的目录移到废纸篓。
 
-全局规则里已经写明这条原则，Claude 装东西时会照做。
+**清单和同步**
+
+`--shim` 和 `--link-skill` 会自动记进清单。`hostrun --sync` 照清单把当前这台虚拟机接上，可以重复运行；`setup-vm.sh` 最后会自动执行一次。
+
+**留在虚拟机里的**
+- 按本机情况生成的 `claude-vm-hostrun` skill、应用自己管理的 skill（桌面版同步的、插件带的）。
+- 必须和 Claude 在同一台机器上的东西：Claude 应用的插件、按默认方式启动的 MCP 服务。
+- 还在试用、不确定留不留的 skill 可以先装在虚拟机里，确定要留再搬到宿主机。
+
+**代价**
+- skill 依赖共享目录：共享没挂上时这些 skill 暂时不可用（这时 `hostrun` 也用不了）。
+- 虚拟机快照管不到 skill：回滚快照时 skill 不会跟着回退。宿主机的 skill 库自己做好备份。
+- 改一个 skill，所有虚拟机和宿主机上的 AI 工具都会受影响。
+
+全局规则里已经写明这条原则：用户给的安装指令，哪怕是可以直接运行的命令，Claude 也会改到宿主机上执行。
 
 ## 共享目录的文件权限
 
@@ -251,6 +277,8 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 | 以为宿主机上的工具装了就能用 | 宿主机上有飞书 `lark-cli`，但通过 SSH 调用报 `keychain access blocked`：它的密钥在钥匙串里。如果直接卸载虚拟机里的那一份，飞书相关的 skill 会全部失效 | 打开钥匙串模式，让任务跑在宿主机的桌面登录会话里。卸载虚拟机里的工具之前，先用 `hostrun 工具 状态命令` 确认宿主机上的那份能用 |
 | 用密码解锁钥匙串 | 想把宿主机登录密码存起来，每次用 `security unlock-keychain` 解锁 | 不这样做：密码会以明文形式留在文件里。改用钥匙串模式，钥匙串本来就在桌面登录时解锁了，让任务跑进那个会话即可 |
 | 可选功能的默认值写成「关闭」 | 不带参数重跑配置脚本时，把手动装好的 LaunchAgent 卸载了 | 没指定时沿用上次的设置；从没设置过就不去动它。只有明确传 `on`、`off` 才改 |
+| 共享目录的缓存过期 | 宿主机的桌面目录明明在，虚拟机里 `ls` 却报 `No such file or directory`，指向它的 skill 链接也跟着失效。原因是虚拟机的共享目录驱动缓存了过期的目录列表 | 在宿主机上对那个目录的上级做一次改动，缓存就会刷新。`hostrun --refresh <路径>` 就是做这件事。文件没有丢，不要去「恢复」 |
+| skill 两边各放一份 | 宿主机和虚拟机各有几十个同名 skill，版本差了两个月；宿主机上还有 26 个 skill 链接本来就是坏的，一直没人发现 | 只留一份，放在宿主机的 skill 库，其他地方都用链接。搬之前用 `migrate-skills.sh` 预览 |
 | 管理子命令和真实命令重名 | 早期的 `hostrun ls -la` 被当成「列出后台任务」 | 管理功能统一改成 `--ls`、`--log` 这类以 `--` 开头的参数 |
 | 通过 stdin 把脚本传给 `bash -s` | 脚本里的子进程读 stdin 时，会把后面的脚本吞掉 | 脚本用 base64 编码后，通过命令行参数传过去 |
 | Homebrew 的依赖关系记录不全 | `brew deps` 没列出 node 实际链接的库，手动按清单删会把 node 弄坏 | 只卸载顶层的包，再运行 `brew autoremove` |
@@ -259,10 +287,12 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 
 | 文件 | 作用 |
 |---|---|
-| `REPLICATE.md` | 写给虚拟机里的 Claude 的复刻步骤，读完就能照做 |
+| `NEW-VM.md` | 换大脑 SOP：把一台新虚拟机接上原来的身体，多台虚拟机同时用的注意事项 |
+| `REPLICATE.md` | 第一次搭建这套方案时的详细步骤（写给虚拟机里的 Claude） |
 | `scripts/setup-vm.sh` | 虚拟机端一键配置，可以重复运行 |
 | `scripts/setup-host.sh` | 宿主机端配置（装 tmux、存 PATH 和环境变量快照），由 `setup-vm.sh` 通过 SSH 自动执行 |
 | `scripts/hostrun` | 任务下发工具。宿主机上运行的那部分逻辑也在这个文件里，每次随命令一起发过去，宿主机上不用安装 |
+| `scripts/migrate-skills.sh` | 把虚拟机里的 skill 搬到宿主机的 skill 库，换成链接。默认只预览 |
 | `scripts/verify.sh` | 端到端自检（需要连宿主机） |
 | `tests/test-local.sh` | 本地测试：语法、路径换算、参数转义、配置段改写、shellcheck（不需要连宿主机） |
 | `templates/CLAUDE.md.tmpl` | 写入虚拟机 `~/.claude/CLAUDE.md` 的核心规则模板 |
@@ -288,13 +318,15 @@ bash scripts/verify.sh
 在虚拟机里：
 - 删除 `~/.ssh/config` 中 `claude-vm-hostrun` 标记之间的内容。
 - 删除 `~/.claude/CLAUDE.md` 中 `claude-vm-hostrun` 标记之间的内容，以及 `~/.claude/skills/claude-vm-hostrun/` 目录。
-- 删除 `~/.local/bin/hostrun`、`~/.config/claude-vm-hostrun/`、`~/.ssh/id_<别名>*`。
+- 删除 `~/.local/bin/hostrun`、`~/.config/claude-vm-hostrun/`、`~/.ssh/id_<别名>*`，以及 `hostrun --shims` 列出的转发命令（先用 `hostrun --unshim`）。
+- `~/.claude/skills/` 里指向宿主机的 skill 链接：不再共享目录的话会失效，按需删除。
 - 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。如果不再需要，运行 `sudo launchctl config user umask 022` 恢复默认值。
 
 在宿主机上：
 - 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。
 - 删除 `~/.ssh/authorized_keys` 里注释为 `claude-vm-hostrun:<虚拟机名>` 的那一行。
-- 不需要的话执行 `brew uninstall tmux`，并删除 `~/.cache/vmjobs`。
+- 不需要的话执行 `brew uninstall tmux`，并删除 `~/.cache/vmjobs`、`~/.config/claude-vm-hostrun/`。打开过钥匙串模式的话先运行 `setup-vm.sh --keychain off`。
+- `~/.agents/skills/` 是宿主机自己的 skill 库，不属于本方案，不要删。
 
 ## 许可证
 

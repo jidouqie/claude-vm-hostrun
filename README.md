@@ -148,6 +148,21 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 **共享目录里的文件在宿主机上为什么归 root？**
 见上面的「共享目录的文件权限」。
 
+## 踩过的坑
+
+搭建和使用过程中实际遇到的问题，记下来避免再犯。
+
+| 坑 | 现象 | 正确做法 |
+|---|---|---|
+| **Claude 把宿主机上能做的事推给用户** | `gh` 通过 SSH 读不到钥匙串里的登录状态，Claude 就让用户去宿主机终端里运行 `git push`，违背了这套方案的初衷 | 先找不依赖钥匙串的替代路径。git 推送走宿主机的 GitHub SSH 密钥，`hostrun git push` 就能推。全局规则里已经写明：能通过 SSH 做的事，Claude 一律自己做 |
+| 虚拟机新建的文件在宿主机上归 root | 宿主机上 `gh repo create` 写不进 `.git/config`，git 报 `dubious ownership` | 虚拟机设置 `umask 002`，包括 `launchctl config user umask 002`；新建项目、`git init`、`git clone` 放到宿主机上做 |
+| Claude 桌面版的文件工具不读 `~/.zshenv` | 文件工具新建的文件仍然是 `-rw-r--r--`，宿主机写不了 | 用 `launchctl` 给图形界面 App 设置 umask，并重启虚拟机 |
+| SSH 会话读不到钥匙串 | `gh`、https 方式的 git 推送在 `hostrun` 里显示「未登录」 | git 改用 SSH 地址；真正只能靠钥匙串的操作（建仓库、改可见性），才请用户在宿主机上做 |
+| 在 Claude 输入框里用 `!` 运行命令 | 命令在虚拟机里执行，`~` 是虚拟机自己的主目录，找不到宿主机上的项目 | 宿主机上的事交给 Claude 用 `hostrun` 做 |
+| 管理子命令和真实命令重名 | 早期的 `hostrun ls -la` 被当成「列出后台任务」 | 管理功能统一改成 `--ls`、`--log` 这类以 `--` 开头的参数 |
+| 通过 stdin 把脚本传给 `bash -s` | 脚本里的子进程读 stdin 时，会把后面的脚本吞掉 | 脚本用 base64 编码后，通过命令行参数传过去 |
+| Homebrew 的依赖关系记录不全 | `brew deps` 没列出 node 实际链接的库，手动按清单删会把 node 弄坏 | 只卸载顶层的包，再运行 `brew autoremove` |
+
 ## 文件
 
 | 文件 | 作用 |

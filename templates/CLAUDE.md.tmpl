@@ -47,4 +47,5 @@
   - 日志在宿主机的 `~/.cache/vmjobs/<任务名>.log`，最后一行是 `EXIT=<退出码>`。
 - 宿主机上的 dev server 要从虚拟机访问时，让它监听 0.0.0.0，然后在虚拟机里打开 `http://{{HOST_IP}}:端口`。
 - SSH 会话里没法弹出钥匙串窗口，也没法做图形界面授权。需要这类授权的命令，请用户在宿主机上处理。
+- git 推送、拉取走宿主机的 GitHub SSH 密钥，不需要钥匙串：远程地址用 `git@github.com:...` 形式，再 `hostrun git push`。不要因为 `gh` 读不到登录状态，就让用户去宿主机终端推送。
 - 访问 {{HOST_IP}} 或共享目录时，如果被 Claude Code 沙箱拦住（报错 `No route to host` 或 `Operation not permitted`），需要关闭沙箱重新运行。

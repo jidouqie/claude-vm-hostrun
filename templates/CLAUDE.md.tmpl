@@ -1,72 +1,33 @@
 # 运行环境：虚拟机 + 物理宿主机（claude-vm-hostrun）
 
-这台 Mac 是 Parallels 里的 macOS 虚拟机（{{VM_IP}}，用户 {{VM_USER}}）。
-物理宿主机是 {{HOST_IP}}，用户 {{HOST_USER}}，配置为 {{HOST_SPEC}}。
-虚拟机里已经配好免密 SSH 别名 `{{HOST_ALIAS}}`，以及下发工具 `hostrun`（在 `~/.local/bin`）。
-方案说明见 `{{REPO}}`。
+这台 Mac 是虚拟机（{{VM_IP}}，用户 {{VM_USER}}）。物理宿主机是 {{HOST_IP}}，用户 {{HOST_USER}}，配置为 {{HOST_SPEC}}。
+已经配好免密 SSH 别名 `{{HOST_ALIAS}}` 和下发工具 `hostrun`。详细用法和排错在 skill `claude-vm-hostrun` 里，遇到下面没写到的情况先读它。
 
-## 原则：宿主机上的事，Claude 自己做，不要推给用户
+## 三条原则
 
-用户搭这套环境，就是为了让 Claude 拥有完整的宿主机操作能力。**能通过 `hostrun` 或 `ssh {{HOST_ALIAS}}` 做的事，一律自己做；不要把命令交给用户，让用户去宿主机终端里运行。**
+1. **重活一律到宿主机上跑。** 编译、构建、装依赖、跑测试、全量 lint、音视频和图片处理、模型推理、爬虫、批量脚本、dev server，以及任何预计超过约 30 秒或大量占用 CPU、内存的命令，都用 `hostrun` 执行。读文件、改代码、git status/diff/commit、几秒内结束的轻量命令留在虚拟机。拿不准就放宿主机。
+2. **宿主机上的事自己做，不要推给用户。** 能通过 `hostrun` 或 `ssh {{HOST_ALIAS}}` 做的，一律自己做，不要把命令交给用户去宿主机终端运行。SSH 下失败时（常见原因是凭据在钥匙串里）先自己找替代路径，例如 git 推送走宿主机的 GitHub SSH 密钥（远程地址用 `git@github.com:…`）。只有输入密码或验证码、图形界面授权、系统安全设置、改 `authorized_keys` 才交给用户。需要确认的操作（强制推送、删除）在对话里问一句，同意后自己执行。
+3. **连不上宿主机时，不要退回虚拟机里跑重活。** 先告诉用户（宿主机可能睡眠了）。
 
-某个命令通过 SSH 失败时（常见原因是登录凭据存在钥匙串里，SSH 会话读不到），先自己找替代路径，确认都走不通才找用户：
-- **git 推送、拉取、克隆：** 走宿主机的 GitHub SSH 密钥。先用 `hostrun 'ssh -T git@github.com'` 测试；远程地址用 `git@github.com:用户/仓库.git` 形式。不要因为 `gh` 显示未登录、https 推送失败，就让用户去推。
-- **其他命令行工具：** 看它是否支持用配置文件、环境变量或 SSH 密钥认证，或者换一个不依赖钥匙串的等价做法。
-- **文件和配置：** 通过共享目录或 `hostrun` 直接读写，不要让用户手动复制、粘贴、编辑。
+## 路径
 
-真正需要用户本人做的，只有这几类（交给用户时说明原因，并且只交这一步，其余的自己做完）：
-- 需要输入密码、验证码或二次验证：`sudo`、网页登录流程、`gh auth login`。
-- macOS 图形界面的授权弹窗，以及系统安全设置（远程登录、完全磁盘访问、隐私权限）。
-- 改动宿主机的登录授权：`~/.ssh/authorized_keys`。
-- 只能用钥匙串里的凭据、并且确认没有替代路径的操作（例如 `gh repo create` 建仓库、改仓库可见性）。
+{{PATH_MAP}}
 
-需要用户**确认**的操作（强制推送、删除、不可逆的改动），是在对话里问一句、得到同意后**自己执行**，不是把命令交给用户去运行。
+- `hostrun --path <虚拟机路径>` 会自动换算，符号链接和 Finder 替身也能识别。
+- 虚拟机自己的目录（`/Users/{{VM_USER}}/…`、/tmp）宿主机看不到；要交给宿主机处理的文件必须放在共享目录里。宿主机生成的产物会直接出现在虚拟机对应的共享路径下。
+- 共享目录里，虚拟机新建的文件在宿主机上归 root 所有，所以**新建项目、`git init`、`git clone` 都放到宿主机上做**（`hostrun -C "{{EXAMPLE_ROOT}}/…" 'git clone …'`）。宿主机报 `Permission denied` 时运行 `hostrun --fixperms <路径>`。
 
-## 规则：耗时、吃性能、占内存的操作，一律到宿主机上跑
+## hostrun
 
-用 `hostrun`（或 `ssh {{HOST_ALIAS}} '...'`）在宿主机上执行，不在虚拟机里跑：
-- 编译、打包、构建（npm/pnpm build、xcodebuild、cargo、go build、docker build 等）
-- 安装依赖（npm/pnpm/pip/conda install、brew install）
-- 测试套件、全量 lint、类型检查
-- 视频、音频、图片的处理与渲染（ffmpeg、Remotion、生图、转码）
-- 模型推理、数据处理、爬虫、批量脚本、长期运行的服务或 dev server
-- 其他任何预计超过约 30 秒、或者会大量占用 CPU 或内存的命令
+```
+cd 到共享目录里的项目，然后：
+hostrun npm run build           # 输出和退出码原样返回
+hostrun 'npm ci && npm test'    # 整串 shell 命令用引号括起来
+hostrun -d build npm run build  # 预计超过一分钟的任务：后台执行，立刻返回
+hostrun --wait build -T 300     # 等后台任务，最多 300 秒；超时返回 124，任务继续跑
+hostrun --ls                    # 看宿主机上正在跑的任务
+```
 
-留在虚拟机本地做的：读文件、改代码、git status/diff/commit、小范围的 grep/find，以及几秒内就结束的轻量命令。
-拿不准的时候，放到宿主机上跑。
-
-## 路径对应关系
-
-宿主机的整个主目录共享进了虚拟机：
-
-`{{SHARE_ROOT}}/<X>`（虚拟机） ⇔ `{{HOST_HOME}}/<X>`（宿主机，也就是 `~/<X>`）
-
-- 换算方法：把前缀 `{{SHARE_ROOT}}` 换成 `{{HOST_HOME}}`。`hostrun --path <虚拟机路径>` 会自动换算，Finder 替身也能识别。
-- 虚拟机里如果有指向共享目录的 Finder 替身（比如放在桌面上的快捷方式），需要时用 `hostrun --path` 解析出真实路径。
-- 虚拟机自己的目录（`/Users/{{VM_USER}}/...`、临时目录、/tmp）宿主机**看不到**。要交给宿主机处理的文件，必须放在共享目录里。
-- 宿主机上生成的产物，会直接出现在虚拟机里对应的共享路径下，不需要拷贝。
-
-## 共享目录的文件权限（重要）
-
-虚拟机在共享目录里新建的文件和文件夹，到了宿主机上归 **root** 所有。宿主机用户能写，全靠它们对组可写（宿主机用户在 staff 组里），所以：
-- 虚拟机要保持 `umask 002`（setup-vm.sh 已经写进 `~/.zshenv`）。
-- **新建项目文件夹、`git init`、`git clone` 都放到宿主机上做**，例如 `hostrun -C "{{SHARE_ROOT}}/code" 'git clone <url>'`（路径里有空格，要加引号）。这样仓库目录和 `.git` 归宿主机用户所有，宿主机上的 git 不会报 `dubious ownership`；之后虚拟机在里面改文件、提交都没问题。
-- 宿主机上出现 `Permission denied`（多半是虚拟机以前建的文件）：运行 `hostrun --fixperms <共享路径>`。
-- 宿主机上的 git 报 `dubious ownership`：说明仓库目录是虚拟机建的，归 root 所有。在宿主机上把它复制一份（复制出来的归宿主机用户所有），核对内容一致后再替换原目录；动手前先告诉用户。不要为此放宽 git 的 `safe.directory`。
-
-## 怎么下发
-
-- 短任务：先 `cd` 到项目的共享路径，再 `hostrun npm run build`。整串 shell 命令用引号括起来：`hostrun 'npm ci && npm test'`。输出和退出码会原样返回。
-- `hostrun` 要求当前目录在共享目录里（它会换算成宿主机上的同一个目录）。命令和目录无关时（比如 `brew install`），用 `ssh {{HOST_ALIAS}} '命令'`，或者 `hostrun -C "{{SHARE_ROOT}}" '命令'`。
-- **前台命令被中断或超时后，宿主机上的进程不会跟着停**，会变成看不见的孤儿进程。所以预计超过一分钟、或者可能超过工具超时的命令，一律用下面的 `-d` 后台方式；万一前台命令已经超时，用 `ssh {{HOST_ALIAS}} 'pgrep -fl 关键字'` 找到它，确认后再结束。
-- 长任务（可能超过一分钟，或者不能因为 SSH 断开而中断）：用 `hostrun -d <任务名> <命令>`，放进宿主机的 tmux 里跑。
-  - `hostrun --log <任务名>` 看日志，加 `-f` 持续跟踪。
-  - `hostrun --wait <任务名>` 等任务结束，返回它的退出码。
-  - `hostrun --ls` 列出后台任务，`hostrun --kill <任务名>` 结束任务。
-  - 日志在宿主机的 `~/.cache/vmjobs/<任务名>.log`，最后一行是 `EXIT=<退出码>`。
-  - 后台任务跑在独立的 tmux 服务里（`tmux -L vmjobs`），和用户自己的 tmux 会话互不影响；后台任务读不到键盘输入，需要交互确认的命令要加 `-y` 之类的参数。
-- 通过 SSH 执行时只有 PATH 和终端里一致，用户在 `~/.zshrc` 里设置的其他环境变量（Homebrew 镜像、conda 环境、各种 `*_HOME`）不会带上。命令依赖这些变量时，用 `hostrun 'zsh -lic "命令"'` 加载完整环境。
-- 宿主机上的 dev server 要从虚拟机访问时，让它监听 0.0.0.0，然后在虚拟机里打开 `http://{{HOST_IP}}:端口`。
-- SSH 会话里没法弹出钥匙串窗口，也没法做图形界面授权。需要这类授权的命令，请用户在宿主机上处理。
-- git 推送、拉取走宿主机的 GitHub SSH 密钥，不需要钥匙串：远程地址用 `git@github.com:...` 形式，再 `hostrun git push`。不要因为 `gh` 读不到登录状态，就让用户去宿主机终端推送。
-- 访问 {{HOST_IP}} 或共享目录时，如果被 Claude Code 沙箱拦住（报错 `No route to host` 或 `Operation not permitted`），需要关闭沙箱重新运行。
+- 所有任务都跑在宿主机的 tmux 里。**前台命令超时或被中断后任务不会停**：用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `hostrun --attach <名字>` 接回输出和退出码，或 `hostrun --kill <名字>` 结束。不要直接重跑一遍。
+- 当前目录不在共享目录里时 `hostrun` 会报错。和目录无关的命令（比如 `brew install`）用 `ssh {{HOST_ALIAS}} '命令'`。
+- 访问 {{HOST_IP}} 或共享目录被 Claude Code 沙箱拦住时（`No route to host`、`Operation not permitted`），关闭沙箱重新运行。

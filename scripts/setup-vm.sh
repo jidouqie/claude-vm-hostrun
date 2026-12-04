@@ -1,18 +1,22 @@
 #!/bin/bash
 # claude-vm-hostrun：虚拟机端一键配置。在虚拟机里运行，可以重复运行。
 # 第一次运行：探测宿主机、生成密钥、写 ssh 别名；如果宿主机还没装公钥，打印安装方法后以退出码 2 结束。
-# 装好公钥后再运行一次：配置宿主机（tmux、PATH），安装 hostrun，写入 ~/.claude/CLAUDE.md，最后自检。
+# 装好公钥后再运行一次：配置宿主机（tmux、PATH、环境变量），安装 hostrun，写入全局规则和 skill，最后自检。
+# 重复运行时会沿用上一次的参数（别名、宿主机用户名、共享目录），宿主机 IP 每次重新探测。
 #
 # 退出码：0 完成；1 参数或环境问题；2 需要用户把公钥装到宿主机；3 宿主机 SSH（远程登录）不通
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
+CONF_DIR="$HOME/.config/claude-vm-hostrun"
+DEFAULT_SHARE="/Volumes/My Shared Files/Home"
 
-ALIAS="host"
+ALIAS=""
 HOST_IP=""
 HOST_USER=""
-SHARE_ROOT="/Volumes/My Shared Files/Home"
+SHARE_ROOT=""; SHARE_SET=0
+MAPS=(); MAPS_SET=0
 WRITE_CLAUDE_MD=1
 FORCE=0
 
@@ -21,21 +25,37 @@ usage() {
 用法：bash setup-vm.sh [选项]
 
   --alias NAME       ssh 别名，默认 host
-  --host-ip IP       宿主机 IP，默认取虚拟机默认网关所在网段的 .2（Parallels 共享网络的宿主机地址）
+  --host-ip IP       宿主机 IP。默认自动探测：先试默认网关所在网段的 .2（Parallels 共享网络），再试网关本身（UTM、Tart 等）
   --host-user NAME   宿主机登录用户名，默认从共享主目录里的 shell 配置推断
-  --share PATH       宿主机主目录在虚拟机里的挂载路径，默认 "/Volumes/My Shared Files/Home"
-  --no-claude-md     不改写 ~/.claude/CLAUDE.md
+  --share PATH       宿主机主目录在虚拟机里的挂载路径，默认 "$DEFAULT_SHARE"；
+                     没有共享整个主目录时传空字符串：--share ''
+  --map VM=HOST      额外的共享目录：虚拟机路径=宿主机路径，可以写多次。
+                     例如只共享了 code 目录：--share '' --map "/Volumes/My Shared Files/code=/Users/me/code"
+  --clear-maps       清掉以前用 --map 设置的额外共享目录
+  --no-claude-md     不改写 ~/.claude/CLAUDE.md，也不安装 skill
   --force            不是虚拟机也继续
   -h, --help         显示帮助
+
+不带参数重复运行时，沿用上一次的别名、用户名和共享目录设置。
 EOF
 }
 
+step() { printf '\n== %s\n' "$*"; }
+ok()   { printf '   ✓ %s\n' "$*"; }
+die()  { local code=$1; shift; printf '   ✗ %s\n' "$*" >&2; exit "$code"; }
+need() { [ $# -ge 2 ] || die 1 "$1 后面缺少参数"; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --alias) ALIAS="$2"; shift 2 ;;
-    --host-ip) HOST_IP="$2"; shift 2 ;;
-    --host-user) HOST_USER="$2"; shift 2 ;;
-    --share) SHARE_ROOT="${2%/}"; shift 2 ;;
+    --alias) need "$@"; ALIAS="$2"; shift 2 ;;
+    --host-ip) need "$@"; HOST_IP="$2"; shift 2 ;;
+    --host-user) need "$@"; HOST_USER="$2"; shift 2 ;;
+    --share) need "$@"; SHARE_ROOT="${2%/}"; SHARE_SET=1; shift 2 ;;
+    --map)
+      need "$@"
+      case "$2" in /*=/*) ;; *) die 1 "--map 的格式是 虚拟机路径=宿主机路径，两边都要是绝对路径：$2" ;; esac
+      MAPS[${#MAPS[@]}]="$2"; MAPS_SET=1; shift 2 ;;
+    --clear-maps) MAPS=(); MAPS_SET=1; shift ;;
     --no-claude-md) WRITE_CLAUDE_MD=0; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -43,9 +63,27 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-step() { printf '\n== %s\n' "$*"; }
-ok()   { printf '   ✓ %s\n' "$*"; }
-die()  { local code=$1; shift; printf '   ✗ %s\n' "$*" >&2; exit "$code"; }
+# ---------------------------------------------------------------- 沿用上一次的设置
+P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=()
+load_prev() {
+  local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME=""
+  local SHARE_MAPS
+  SHARE_MAPS=()
+  # shellcheck disable=SC1091
+  . "$CONF_DIR/env" || return 1
+  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT
+  P_MAPS=( ${SHARE_MAPS[@]+"${SHARE_MAPS[@]}"} )
+}
+[ -f "$CONF_DIR/env" ] && load_prev
+[ -n "$ALIAS" ] || ALIAS=${P_ALIAS:-host}
+HOST_USER_FROM=""
+if [ -z "$HOST_USER" ] && [ -n "$P_USER" ]; then HOST_USER=$P_USER; HOST_USER_FROM="沿用上次"; fi
+if [ $SHARE_SET -eq 0 ]; then
+  if [ $P_FOUND -eq 1 ]; then SHARE_ROOT=$P_SHARE
+  elif [ -d "$DEFAULT_SHARE" ]; then SHARE_ROOT=$DEFAULT_SHARE
+  fi
+fi
+if [ $MAPS_SET -eq 0 ]; then MAPS=( ${P_MAPS[@]+"${P_MAPS[@]}"} ); fi
 
 # 把 BLOCK_FILE 的内容（含首尾标记行）写进 FILE：已有同标记段则原地替换，没有则追加到末尾
 replace_block() {
@@ -78,33 +116,48 @@ if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" != "1" ] && [ $FORCE -eq 0 ]
   die 1 "这台机器看起来不是虚拟机（kern.hv_vmm_present≠1）。确定要继续请加 --force。"
 fi
 ok "虚拟机：$(sysctl -n machdep.cpu.brand_string)"
-[ -d "$SHARE_ROOT" ] || die 1 "找不到共享的宿主机主目录：$SHARE_ROOT。请在 Parallels 的「共享」里开启主目录共享，或用 --share 指定路径。"
-ls "$SHARE_ROOT" >/dev/null 2>&1 || die 1 "无法读取 $SHARE_ROOT（如果在 Claude Code 里运行，可能是沙箱拦截，需要关闭沙箱重试）"
-ok "共享主目录：$SHARE_ROOT"
+if [ -z "$SHARE_ROOT" ] && [ ${#MAPS[@]} -eq 0 ]; then
+  die 1 "找不到共享目录：默认的 ${DEFAULT_SHARE} 不存在。请在虚拟机软件的「共享」里开启宿主机主目录共享；如果只共享了部分目录，用 --share '' --map 虚拟机路径=宿主机路径 指定。"
+fi
+if [ -n "$SHARE_ROOT" ]; then
+  [ -d "$SHARE_ROOT" ] || die 1 "找不到共享的宿主机主目录：${SHARE_ROOT}。请开启主目录共享，或用 --share 指定路径。"
+  ls "$SHARE_ROOT" >/dev/null 2>&1 || die 1 "无法读取 ${SHARE_ROOT}（如果在 Claude Code 里运行，可能是沙箱拦截，需要关闭沙箱重试）"
+  ok "共享主目录：$SHARE_ROOT"
+fi
+i=0
+while [ $i -lt ${#MAPS[@]} ]; do
+  m=${MAPS[$i]}; i=$((i + 1))
+  v=${m%%=/*}
+  [ -d "$v" ] || die 1 "--map 里的虚拟机路径不存在：$v"
+  ok "共享目录：$v ⇔ /${m#*=/}"
+done
 
 # ---------------------------------------------------------------- 2. 宿主机 IP
 step "探测宿主机"
+VM_IP=$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null || true)
 if [ -z "$HOST_IP" ]; then
   GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
   [ -n "$GW" ] || die 1 "取不到默认网关，请用 --host-ip 指定宿主机 IP"
-  HOST_IP="${GW%.*}.2"
-fi
-VM_IP=$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null || true)
-if ! nc -z -G 3 "$HOST_IP" 22 >/dev/null 2>&1; then
-  die 3 "连不上 $HOST_IP:22。请在宿主机打开「系统设置 → 通用 → 共享 → 远程登录」，点 ⓘ 勾选「允许远程用户完全磁盘访问」，然后重新运行本脚本。（IP 不对的话用 --host-ip 指定）"
+  # Parallels 共享网络：宿主机是网段里的 .2。UTM、Tart 等基于 Apple 虚拟化框架的 NAT：宿主机就是网关
+  for c in "${GW%.*}.2" "$GW"; do
+    if nc -z -G 3 "$c" 22 >/dev/null 2>&1; then HOST_IP=$c; break; fi
+  done
+  [ -n "$HOST_IP" ] || die 3 "${GW%.*}.2 和 $GW 的 22 端口都连不上。请在宿主机打开「系统设置 → 通用 → 共享 → 远程登录」，点 ⓘ 勾选「允许远程用户完全磁盘访问」，然后重新运行本脚本。（宿主机在别的地址的话用 --host-ip 指定）"
+elif ! nc -z -G 3 "$HOST_IP" 22 >/dev/null 2>&1; then
+  die 3 "连不上 $HOST_IP:22。请在宿主机打开「系统设置 → 通用 → 共享 → 远程登录」，点 ⓘ 勾选「允许远程用户完全磁盘访问」，然后重新运行本脚本。"
 fi
 ok "宿主机 SSH：$HOST_IP:22 可连接（本机 ${VM_IP:-未知}）"
 
 # ---------------------------------------------------------------- 3. 宿主机用户名
 if [ -z "$HOST_USER" ]; then
+  [ -n "$SHARE_ROOT" ] || die 1 "没有共享宿主机主目录，推断不出宿主机用户名，请用 --host-user 指定（宿主机上运行 whoami 可以看到）"
   HOST_USER=$(cd "$SHARE_ROOT" 2>/dev/null && cat .zshrc .zprofile .bash_profile .bashrc .zshenv .ssh/config .profile 2>/dev/null \
     | grep -oE '/Users/[A-Za-z0-9._-]+' | sed 's#/Users/##' | grep -vxE 'Shared|Guest' \
     | sort | uniq -c | sort -rn | awk 'NR==1{print $2}')
   [ -n "$HOST_USER" ] || die 1 "推断不出宿主机用户名，请用 --host-user 指定（宿主机上运行 whoami 可以看到）"
-  ok "宿主机用户名（推断）：$HOST_USER"
-else
-  ok "宿主机用户名：$HOST_USER"
+  HOST_USER_FROM="推断"
 fi
+ok "宿主机用户名${HOST_USER_FROM:+（$HOST_USER_FROM）}：$HOST_USER"
 
 # ---------------------------------------------------------------- 4. 密钥
 step "SSH 密钥与别名"
@@ -136,6 +189,7 @@ Host $ALIAS
     IdentityFile $KEY
     IdentitiesOnly yes
     StrictHostKeyChecking accept-new
+    ConnectTimeout 5
     ServerAliveInterval 30
     ControlMaster auto
     ControlPath ~/.ssh/cm-%r@%h:%p
@@ -144,7 +198,7 @@ $SSH_END
 EOF
   replace_block ~/.ssh/config "$SSH_BEGIN" "$SSH_END" "$B"
   rm -f "$B"
-  ok "~/.ssh/config 已写入别名 $ALIAS → $HOST_USER@$HOST_IP"
+  ok "已在 ~/.ssh/config 写入别名 $ALIAS → $HOST_USER@$HOST_IP"
 fi
 
 # ---------------------------------------------------------------- 6. 免密测试
@@ -160,7 +214,7 @@ if [ $? -ne 0 ]; then
   printf '   如果用户名不对，请用 --host-user 指定正确的宿主机用户名后重跑。\n'
   printf '   用户名没错的话，请任选一种方式安装公钥，装好后重新运行本脚本：\n\n'
   # 开头多写一个空行：authorized_keys 末尾没有换行时，新公钥不会和上一行粘在一起
-  if [ -f "$SHARE_ROOT/.ssh/authorized_keys" ]; then
+  if [ -n "$SHARE_ROOT" ] && [ -f "$SHARE_ROOT/.ssh/authorized_keys" ]; then
     printf '   在【虚拟机】终端里执行（通过共享目录追加到宿主机）：\n'
     printf '     { echo; cat "%s.pub"; } >> "%s/.ssh/authorized_keys"\n\n' "$KEY" "$SHARE_ROOT"
     printf '   或者在【宿主机】终端里执行：\n'
@@ -175,25 +229,31 @@ fi
 ok "ssh $ALIAS 免密登录成功"
 
 # ---------------------------------------------------------------- 7. 宿主机端配置
-step "配置宿主机（tmux、PATH、日志目录）"
+step "配置宿主机（tmux、PATH、环境变量、日志目录）"
 # 用 base64 通过命令行传脚本，而不是走 stdin：脚本里的子进程（交互 zsh、brew）读 stdin 时不会吞掉后面的脚本
 HOST_B64=$(base64 < "$SCRIPT_DIR/setup-host.sh" | tr -d '\n')
+# shellcheck disable=SC2029
 HOST_OUT=$(ssh "$ALIAS" "bash -c \"\$(printf %s $HOST_B64 | base64 --decode)\" setup-host" < /dev/null) || { printf '%s\n' "$HOST_OUT" | sed 's/^/   /'; die 1 "宿主机端配置失败"; }
 printf '%s\n' "$HOST_OUT" | grep '^\[setup-host\]' | sed 's/^\[setup-host\] /   · /'
 HOST_HOME=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_HOME=//p')
 HOST_SPEC=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_SPEC=//p')
 [ -n "$HOST_HOME" ] || die 1 "没拿到宿主机主目录"
-ok "宿主机：$HOST_SPEC；主目录 $HOST_HOME"
+ok "宿主机：${HOST_SPEC}；主目录 $HOST_HOME"
 
 # ---------------------------------------------------------------- 8. hostrun
 step "安装 hostrun"
-CONF_DIR="$HOME/.config/claude-vm-hostrun"
 mkdir -p "$CONF_DIR"
 {
   printf 'HOST_ALIAS=%q\n' "$ALIAS"
   printf 'HOST_IP=%q\n' "$HOST_IP"
+  printf 'HOST_USER=%q\n' "$HOST_USER"
   printf 'HOST_HOME=%q\n' "$HOST_HOME"
   printf 'SHARE_ROOT=%q\n' "$SHARE_ROOT"
+  printf 'SHARE_MAPS=('
+  i=0
+  while [ $i -lt ${#MAPS[@]} ]; do printf ' %q' "${MAPS[$i]}"; i=$((i + 1)); done
+  printf ' )\n'
+  printf 'VM_NAME=%q\n' "$VM_NAME"
   printf 'REPO=%q\n' "$REPO"
 } > "$CONF_DIR/env"
 mkdir -p "$HOME/.local/bin"
@@ -203,6 +263,7 @@ case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *)
     B=$(mktemp)
+    # shellcheck disable=SC2016
     printf '%s\n%s\n%s\n' '# >>> claude-vm-hostrun >>>' 'export PATH="$HOME/.local/bin:$PATH"' '# <<< claude-vm-hostrun <<<' > "$B"
     replace_block "$HOME/.zshrc" '# >>> claude-vm-hostrun >>>' '# <<< claude-vm-hostrun <<<' "$B"
     rm -f "$B"
@@ -237,22 +298,43 @@ else
   echo "       sudo launchctl config user umask 002"
 fi
 
-# ---------------------------------------------------------------- 9. CLAUDE.md
+# ---------------------------------------------------------------- 9. 全局规则和 skill
 if [ $WRITE_CLAUDE_MD -eq 1 ]; then
-  step "写入全局规则 ~/.claude/CLAUDE.md"
+  step "写入全局规则 ~/.claude/CLAUDE.md，安装 skill"
+  # 路径对应关系：每个共享根目录一行
+  PATH_MAP=""
+  if [ -n "$SHARE_ROOT" ]; then
+    PATH_MAP="- \`$SHARE_ROOT/<X>\`（虚拟机） ⇔ \`$HOST_HOME/<X>\`（宿主机，也就是 \`~/<X>\`）"
+  fi
+  i=0
+  while [ $i -lt ${#MAPS[@]} ]; do
+    m=${MAPS[$i]}; i=$((i + 1))
+    PATH_MAP="${PATH_MAP:+$PATH_MAP
+}- \`${m%%=/*}/<X>\`（虚拟机） ⇔ \`/${m#*=/}/<X>\`（宿主机）"
+  done
+  if [ -n "$SHARE_ROOT" ]; then EXAMPLE_ROOT=$SHARE_ROOT; else EXAMPLE_ROOT=${MAPS[0]%%=/*}; fi
+
+  # 用环境变量替换模板里的 {{名字}}
+  render() {
+    VM_IP="${VM_IP:-未知}" VM_USER="$(id -un)" HOST_IP="$HOST_IP" HOST_USER="$HOST_USER" \
+    HOST_HOME="$HOST_HOME" HOST_SPEC="$HOST_SPEC" HOST_ALIAS="$ALIAS" REPO="$REPO" \
+    PATH_MAP="$PATH_MAP" EXAMPLE_ROOT="$EXAMPLE_ROOT" \
+      perl -pe 's/\{\{(\w+)\}\}/exists $ENV{$1} ? $ENV{$1} : "{{$1}}"/ge' "$1"
+  }
+
   MD_BEGIN='<!-- >>> claude-vm-hostrun >>> -->'
   MD_END='<!-- <<< claude-vm-hostrun <<< -->'
   B=$(mktemp)
-  {
-    echo "$MD_BEGIN"
-    VM_IP="${VM_IP:-未知}" VM_USER="$(id -un)" HOST_IP="$HOST_IP" HOST_USER="$HOST_USER" \
-    HOST_HOME="$HOST_HOME" HOST_SPEC="$HOST_SPEC" HOST_ALIAS="$ALIAS" SHARE_ROOT="$SHARE_ROOT" REPO="$REPO" \
-      perl -pe 's/\{\{(\w+)\}\}/exists $ENV{$1} ? $ENV{$1} : "{{$1}}"/ge' "$REPO/templates/CLAUDE.md.tmpl"
-    echo "$MD_END"
-  } > "$B"
+  { echo "$MD_BEGIN"; render "$REPO/templates/CLAUDE.md.tmpl"; echo "$MD_END"; } > "$B"
   replace_block "$HOME/.claude/CLAUDE.md" "$MD_BEGIN" "$MD_END" "$B"
   rm -f "$B"
-  ok "已更新（只改动 claude-vm-hostrun 标记之间的内容）"
+  ok "全局规则已更新（只改动 claude-vm-hostrun 标记之间的内容）"
+
+  # skill：详细用法和排错，Claude 需要时才加载。这个目录完全由本脚本管理
+  SKILL_DIR="$HOME/.claude/skills/claude-vm-hostrun"
+  mkdir -p "$SKILL_DIR"
+  render "$REPO/templates/SKILL.md.tmpl" > "$SKILL_DIR/SKILL.md"
+  ok "skill 已安装：$SKILL_DIR/SKILL.md"
 fi
 
 # ---------------------------------------------------------------- 10. 自检
@@ -265,4 +347,4 @@ if [ $NEED_LAUNCHD_UMASK -eq 1 ]; then
 elif [ $NEED_LAUNCHD_UMASK -eq 2 ]; then
   printf '还差一步：重启虚拟机，让图形界面 App 的 umask 002 生效。\n'
 fi
-printf '建议现在给虚拟机拍一个 Parallels 快照，作为干净的基线。\n'
+printf '建议现在给虚拟机拍一个快照，作为干净的基线。\n'

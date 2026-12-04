@@ -1,51 +1,240 @@
 #!/bin/bash
 # hostrun：在虚拟机里把命令下发到物理宿主机执行（claude-vm-hostrun）。
-# 自动把当前目录（共享路径）换算成宿主机路径；前台执行时输出和退出码原样返回，-d 则放进宿主机 tmux 后台跑。
+# - 自动把当前目录（共享路径）换算成宿主机路径。
+# - 所有任务都放进宿主机上独立的 tmux 服务里跑：前台模式只是跟着看输出，本地被中断或超时后，
+#   任务还在宿主机上继续，可以用 --ls 找到、用 --attach 接回、用 --kill 结束。
 # 兼容 macOS 自带 bash 3.2。
 set -u
 
-CONF="$HOME/.config/claude-vm-hostrun/env"
+CONF="${HOSTRUN_CONF:-$HOME/.config/claude-vm-hostrun/env}"
+SHARE_MAPS=()
+# shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 HOST_ALIAS=${HOST_ALIAS:-host}
-SHARE_ROOT=${SHARE_ROOT:-/Volumes/My Shared Files/Home}
+SHARE_ROOT=${SHARE_ROOT-/Volumes/My Shared Files/Home}
 HOST_HOME=${HOST_HOME:-}
+VM_NAME=${VM_NAME:-$(hostname -s 2>/dev/null || echo vm)}
 
 err() { printf 'hostrun: %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
 用法：
-  hostrun [-C 目录] [-t] [--] 命令 [参数…]     在宿主机前台执行（默认工作目录 = 当前目录换算后的宿主机路径）
-  hostrun [-C 目录] -d 任务名 [--] 命令…       放进宿主机 tmux 后台执行，日志在宿主机 ~/.cache/vmjobs/任务名.log
-  hostrun --log 任务名 [-f] [-n 行数]          查看后台任务日志（-f 持续跟踪）
-  hostrun --wait 任务名                        等后台任务结束，打印日志结尾，并以任务的退出码退出
-  hostrun --ls                                 列出宿主机上运行中的后台任务和最近的日志
-  hostrun --kill 任务名                        结束后台任务
-  hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持 Finder 替身）
+  hostrun [-C 目录] [-n] [--] 命令 [参数…]     在宿主机执行，输出和退出码原样返回（工作目录 = 当前目录换算后的宿主机路径）
+  hostrun [-C 目录] -d 任务名 [--] 命令…       后台执行，立刻返回；日志在宿主机 ~/.cache/vmjobs/任务名.log
+  hostrun [-C 目录] -t [--] 命令…              分配终端直接执行（交互式命令用；连接断开命令就结束）
+
+  hostrun --ls                                 列出宿主机上运行中的任务和最近结束的任务
+  hostrun --attach 任务名 [-T 秒]              接回一个任务：从头输出它的内容并跟到结束，以任务的退出码退出
+  hostrun --wait 任务名 [-T 秒]                等任务结束，打印日志结尾，以任务的退出码退出
+  hostrun --log 任务名 [-f] [-n 行数]          查看任务日志（-f 持续跟踪）
+  hostrun --kill 任务名                        结束任务
+  hostrun --clean                              删除所有已结束任务的日志
+  hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持符号链接和 Finder 替身）
   hostrun --fixperms 路径…                     让共享目录里的文件对组可写，修复宿主机上 Permission denied
 
-管理功能都用 -- 开头，所以 hostrun ls、hostrun kill 之类会照常当作宿主机命令执行。
+前台命令被中断或超时后，任务不会停：用 --ls 找到它（名字是 fg- 开头），再 --attach 接回或 --kill 结束。
+在终端里按 Ctrl-C 会同时结束宿主机上的任务。
+-T 秒：最多等这么久；超时后以退出码 124 返回，任务继续运行。
+-n：不把本地的标准输入转发给命令（在 while read 循环里调用时加上）。
 
 只有一个参数时，它被当作一整串 shell 命令（可以用 && | > 等），例如：hostrun 'npm ci && npm test'
 多个参数时逐个转义后执行，例如：hostrun python3 "带 空格.py"
--t  分配终端（需要交互或彩色进度条时用；此时 stdout/stderr 会合并）
+管理功能都用 -- 开头，所以 hostrun ls、hostrun kill 之类会照常当作宿主机命令执行。
 EOF
 }
 
 [ -n "$HOST_HOME" ] || { err "缺少配置 HOST_HOME，请先运行 claude-vm-hostrun/scripts/setup-vm.sh"; exit 1; }
 
-# ---------- 在宿主机上执行一段 zsh 脚本（base64 传输，避免引号嵌套；stdin 仍然转发给命令）----------
-# 第二个参数传 nostdin 时不读本地 stdin（管理命令和后台任务用），这样在 while read 循环里调用不会吞掉循环的输入
-SSH_TTY_OPT=""
-remote_zsh() {
-  local b64 nflag=""
-  [ "${2:-}" = "nostdin" ] && nflag="-n"
-  b64=$(printf '%s' "$1" | base64 | tr -d '\n')
-  ssh $nflag $SSH_TTY_OPT "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $b64 | base64 --decode)\""
+# ====================================================================================
+# 在宿主机上运行的部分（zsh）。每次调用时随命令一起发过去，所以宿主机上不用安装任何东西，
+# 也不会出现两边版本不一致。参数都是 base64 或纯字母数字，不需要再转义。
+# ====================================================================================
+read -r -d '' REMOTE <<'ZSH' || true
+emulate zsh
+[[ -n $HOME ]] || exit 2
+J="$HOME/.cache/vmjobs"
+TM=(tmux -L vmjobs -f /dev/null)      # 独立的 tmux 服务，不读用户的 tmux 配置，和用户自己的会话互不影响
+action=$1; name=${2:--}
+EXT='(sh|out|err|log|exit|meta|in)'
+nl=$'\n'
+
+dec() { [[ -z $1 || $1 == - ]] && return 0; print -rn -- "$1" | base64 --decode }
+have_tmux() { command -v tmux >/dev/null 2>&1 }
+running() { have_tmux && $TM has-session -t "=$1" 2>/dev/null }
+known() { [[ -f $J/$1.meta || -f $J/$1.log || -f $J/$1.out ]] }
+meta() { sed -n "s/^$2=//p" $J/$1.meta 2>/dev/null }
+job_code() { if [[ -f $J/$1.exit ]]; then print -r -- ${$(<$J/$1.exit):-1}; else print 143; fi }
+
+# 删除一个任务的全部文件。任务名为空或带斜杠时什么都不做，保证只会删到日志目录里的文件
+drop_job() {
+  [[ -n $1 && $1 != */* && $1 != .* ]] || return 0
+  local files=( "$HOME/.cache/vmjobs/$1".${~EXT}(N) )
+  (( $#files )) && rm -f -- $files
+  return 0
 }
 
-# 后台任务用独立的 tmux 服务（socket 名 vmjobs），和用户自己在宿主机上开的 tmux 会话互不影响
-TM="tmux -L vmjobs"
+mkdir -p $J && chmod 700 $J
+
+# 清理：前台任务结束 10 分钟后删除，其余的保留 7 天
+prune() {
+  local f b
+  for f in $J/fg-*.exit(Nmm+10) $J/*.exit(Nm+7); do drop_job ${f:t:r}; done
+  for f in $J/fg-*.meta(Nmm+10) $J/*.meta(Nm+7) $J/*.log(Nm+7); do
+    b=${f:t:r}
+    running $b || [[ -f $J/$b.exit ]] || drop_job $b
+  done
+}
+
+# 把文件里新增的内容输出到 fd 1 或 2；偏移量记在 OFF 里
+typeset -A OFF
+emit() {
+  local f=$1 fd=$2 sz off=${OFF[$1]:-1}
+  [[ -f $f ]] || return 0
+  sz=$(stat -f %z $f 2>/dev/null) || return 0
+  (( sz >= off )) || return 0
+  if (( fd == 2 )); then tail -c +$off $f | head -c $(( sz - off + 1 )) >&2
+  else tail -c +$off $f | head -c $(( sz - off + 1 )); fi
+  OFF[$f]=$(( sz + 1 ))
+}
+
+# 跟着任务的输出直到它结束；返回任务的退出码，超时返回 124
+follow() {
+  local n=$1 limit=${2:-0} fin i=0 t0=$SECONDS
+  while :; do
+    # 先判断是否结束，再输出：这样结束前写入的内容一定能读到
+    fin=0; [[ -f $J/$n.exit ]] && fin=1; running $n || fin=1
+    emit $J/$n.out 1; emit $J/$n.err 2; emit $J/$n.log 1
+    (( fin )) && break
+    (( limit > 0 && SECONDS - t0 >= limit )) && return 124
+    if (( i++ < 40 )); then sleep 0.05; else sleep 0.3; fi
+  done
+  return $(job_code $n)
+}
+
+show_tail() {
+  local n=$1 lines=$2
+  if [[ -f $J/$n.log ]]; then tail -n $lines $J/$n.log
+  else
+    [[ -f $J/$n.out ]] && tail -n $lines $J/$n.out
+    if [[ -s $J/$n.err ]]; then print -- "--- 错误输出 ---"; tail -n $lines $J/$n.err; fi
+  fi
+}
+
+case $action in
+  run)
+    mode=$3; cwd=$(dec $4); cmd=$(dec $5); vm=$(dec $6)
+    if ! have_tmux; then
+      # 没有 tmux：前台退回到直接执行（中断后无法接回），后台不可用
+      if [[ $mode == bg ]]; then print -u2 "宿主机没有 tmux，后台任务不可用。请先在宿主机安装：brew install tmux"; exit 5; fi
+      cd -- $cwd || exit 97
+      exec zsh -c $cmd
+    fi
+    if running $name; then print -u2 "宿主机上已经有同名任务在运行：$name"; exit 4; fi
+    prune
+    drop_job $name
+    { print -r -- "cd -- ${(q)cwd} || exit 97"; print -r -- $cmd } > $J/$name.sh
+    summary=${cmd//$nl/ ; }
+    print -rl -- "start=$(date '+%F %T')" "mode=$mode" "vm=$vm" "cwd=$cwd" "cmd=${summary[1,160]}" > $J/$name.meta
+    B=${(q)J}/$name
+    if [[ $mode == bg ]]; then
+      : > $J/$name.log
+      $TM new-session -d -s $name zsh -fc "zsh $B.sh < /dev/null >> $B.log 2>&1; rc=\$?; print EXIT=\$rc >> $B.log; print \$rc > $B.exit" || exit 5
+      print -r -- "已在宿主机后台启动：${name}（工作目录 ${cwd}）"
+      print -r -- "查看日志：hostrun --log $name    等待结束：hostrun --wait $name"
+      exit 0
+    fi
+    # 前台：标准输入通过命名管道转给任务，输出写到文件，由 follow 转回来
+    mkfifo $J/$name.in || exit 5
+    : > $J/$name.out; : > $J/$name.err
+    $TM new-session -d -s $name zsh -fc "zsh $B.sh < $B.in > $B.out 2> $B.err; print \$? > $B.exit" || { drop_job $name; exit 5 }
+    cat <&0 > $J/$name.in 2>/dev/null &
+    catpid=$!
+    follow $name 0; rc=$?
+    kill $catpid 2>/dev/null
+    exit $rc ;;
+
+  attach)
+    known $name || { print -u2 "没有这个任务：$name"; exit 1 }
+    follow $name ${3:-0}; rc=$?
+    (( rc == 124 )) && print -u2 "任务还在运行：${name}（已等待 ${3} 秒）。再次 --attach 会从头输出；只看最新内容用 --log。"
+    exit $rc ;;
+
+  wait)
+    known $name || { print -u2 "没有这个任务：$name"; exit 1 }
+    limit=${3:-0}; t0=$SECONDS
+    while running $name && [[ ! -f $J/$name.exit ]]; do
+      if (( limit > 0 && SECONDS - t0 >= limit )); then print -u2 "任务还在运行：${name}（已等待 $limit 秒）"; exit 124; fi
+      sleep 1
+    done
+    show_tail $name 30
+    exit $(job_code $name) ;;
+
+  log)
+    known $name || { print -u2 "没有这个任务：$name"; exit 1 }
+    lines=${3:-100}
+    if [[ ${4:-0} == 1 ]]; then exec tail -n $lines -f $J/$name.(log|out|err)(N); fi
+    show_tail $name $lines ;;
+
+  kill)
+    if running $name; then $TM kill-session -t "=$name" && print -r -- "已结束：$name"
+    else print -u2 "没有在运行的任务：$name"; exit 1; fi ;;
+
+  ls)
+    print "运行中的任务："
+    n=0
+    if have_tmux; then
+      for s in ${(f)"$($TM ls -F '#{session_name}' 2>/dev/null)"}; do
+        n=$(( n + 1 ))
+        print -r -- "  $s    开始于 $(meta $s start)    来自 $(meta $s vm)"
+        print -r -- "      目录 $(meta $s cwd)"
+        print -r -- "      命令 $(meta $s cmd)"
+      done
+    fi
+    (( n )) || print "  （无）"
+    print "最近结束的任务："
+    n=0; nfg=0
+    for f in $J/*.meta(Nom[1,60]); do
+      s=${f:t:r}; running $s && continue
+      # 前台任务很多，只列最近 3 个；后台任务最多列 10 个
+      if [[ $s == fg-* ]]; then (( nfg++ < 3 )) || continue; fi
+      (( n++ < 13 )) || break
+      if [[ -f $J/$s.exit ]]; then st="退出码 $(job_code $s)"; else st="被结束或中断"; fi
+      print -r -- "  $s    $st    命令 $(meta $s cmd)"
+    done
+    (( n )) || print "  （无）" ;;
+
+  clean)
+    n=0
+    for f in $J/*.meta(N) $J/*.log(N) $J/*.sh(N); do
+      s=${f:t:r}; running $s && continue
+      [[ -e $f ]] || continue
+      drop_job $s; n=$(( n + 1 ))
+    done
+    print "已清理 $n 个任务的日志" ;;
+
+  *) print -u2 "未知动作：$action"; exit 2 ;;
+esac
+ZSH
+REMOTE_B64=$(printf '%s' "$REMOTE" | base64 | tr -d '\n')
+
+b64() { if [ -z "$1" ]; then printf -- '-'; else printf '%s' "$1" | base64 | tr -d '\n'; fi; }
+
+# remote <n|i> 动作 参数…   n = 不读本地标准输入；i = 把本地标准输入转给宿主机
+remote() {
+  local nflag="" mode=$1; shift
+  [ "$mode" = n ] && nflag="-n"
+  # shellcheck disable=SC2029,SC2086
+  ssh $nflag "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $REMOTE_B64 | base64 --decode)\" hostjob $*"
+}
+
+# 退出码 255 可能是连不上宿主机：确认一下，给出明确的提示
+check_unreachable() {
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$HOST_ALIAS" true >/dev/null 2>&1; then
+    err "连不上宿主机（ssh $HOST_ALIAS 失败）。可能是宿主机睡眠了、关闭了远程登录，或者虚拟机网络变了。"
+    err "不要改在虚拟机里跑重活；网络变了的话重新运行 setup-vm.sh。"
+  fi
+}
 
 # ---------- Finder 替身 ----------
 is_alias_file() {
@@ -74,15 +263,47 @@ physical_path() {
   fi
 }
 
+# ---------- 路径在某个共享根目录下：输出对应的宿主机路径 ----------
+# 共享根目录有两类：宿主机主目录（SHARE_ROOT ⇔ HOST_HOME），以及 SHARE_MAPS 里额外的「虚拟机路径=宿主机路径」
+map_prefix() {
+  local p=$1 i=0 m v h
+  if [ -n "$SHARE_ROOT" ]; then
+    case "$p" in
+      "$SHARE_ROOT") printf '%s\n' "$HOST_HOME"; return 0 ;;
+      "$SHARE_ROOT"/*) printf '%s\n' "$HOST_HOME${p#"$SHARE_ROOT"}"; return 0 ;;
+    esac
+  fi
+  while [ $i -lt ${#SHARE_MAPS[@]} ]; do
+    m=${SHARE_MAPS[$i]}; i=$((i + 1))
+    v=${m%%=/*}; h=/${m#*=/}
+    case "$p" in
+      "$v") printf '%s\n' "$h"; return 0 ;;
+      "$v"/*) printf '%s\n' "$h${p#"$v"}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# ---------- 路径本身已经是宿主机路径 ----------
+is_host_path() {
+  local p=$1 i=0 m h
+  # 宿主机和虚拟机用户名相同时，主目录下的路径无法区分，不接受
+  if [ "$HOST_HOME" != "$HOME" ]; then
+    case "$p" in "$HOST_HOME"|"$HOST_HOME"/*) return 0 ;; esac
+  fi
+  while [ $i -lt ${#SHARE_MAPS[@]} ]; do
+    m=${SHARE_MAPS[$i]}; i=$((i + 1)); h=/${m#*=/}
+    case "$p" in "$h"|"$h"/*) return 0 ;; esac
+  done
+  return 1
+}
+
 # ---------- 虚拟机路径 → 宿主机路径 ----------
 to_host() {
   local p="$1" cur rest target phys hp
   case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
   p="${p%/}"; [ -z "$p" ] && p="/"
-  case "$p" in
-    "$SHARE_ROOT") printf '%s\n' "$HOST_HOME"; return 0 ;;
-    "$SHARE_ROOT"/*) printf '%s\n' "$HOST_HOME${p#"$SHARE_ROOT"}"; return 0 ;;
-  esac
+  map_prefix "$p" && return 0
   # 路径经过符号链接（比如 ~/code -> 共享目录里的 code）：换成物理路径再试一次
   if [ "${2:-}" != "nophys" ] && phys=$(physical_path "$p") && [ "$phys" != "$p" ]; then
     if hp=$(to_host "$phys" nophys); then printf '%s\n' "$hp"; return 0; fi
@@ -98,23 +319,33 @@ to_host() {
     rest="/$(basename "$cur")$rest"
     cur=$(dirname "$cur")
   done
-  # 已经是宿主机路径（宿主机和虚拟机用户名相同时无法区分，不接受）
-  if [ "$HOST_HOME" != "$HOME" ]; then
-    case "$p" in
-      "$HOST_HOME"|"$HOST_HOME"/*) printf '%s\n' "$p"; return 0 ;;
-    esac
-  fi
+  if is_host_path "$p"; then printf '%s\n' "$p"; return 0; fi
   return 1
 }
 
 valid_name() {
   case "$1" in ""|*[!A-Za-z0-9_-]*) err "任务名只能包含字母、数字、_ 和 -：$1"; return 1 ;; esac
 }
+valid_num() {
+  case "$1" in ""|*[!0-9]*) err "$2 后面要跟一个数字：$1"; return 1 ;; esac
+}
 
 # 用单引号转义参数。不用 printf %q：它不转义 = 开头的词，zsh 会把 == 、=ls 这类参数当成命令路径去展开
 q() { local s=$1 sq="'" rp="'\\''"; printf "'%s'" "${s//$sq/$rp}"; }
 
-# ---------- 子命令 ----------
+# 解析「任务名 [-T 秒]」
+name_and_timeout() {
+  name="${1:-}"; valid_name "$name" || exit 1; shift
+  timeout=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -T) [ $# -ge 2 ] || { err "-T 后面缺少秒数"; exit 1; }; valid_num "$2" -T || exit 1; timeout="$2"; shift 2 ;;
+      *) err "未知参数 $1"; exit 1 ;;
+    esac
+  done
+}
+
+# ---------- 管理功能 ----------
 case "${1:-}" in
   ""|-h|--help) usage; exit 0 ;;
 
@@ -132,28 +363,28 @@ case "${1:-}" in
     rc=0
     for a in "$@"; do
       case "$a" in /*) p="$a" ;; *) p="$PWD/$a" ;; esac
-      case "$p" in
-        "$SHARE_ROOT"/*)
-          if chmod -R g+w "$p"; then echo "已修复：$p"; else rc=1; fi ;;
-        *) err "只处理共享目录里的路径：$a"; rc=1 ;;
-      esac
+      if map_prefix "${p%/}" >/dev/null; then
+        if chmod -R g+w "$p"; then echo "已修复：$p"; else rc=1; fi
+      else
+        err "只处理共享目录里的路径：$a"; rc=1
+      fi
     done
     exit $rc ;;
 
-  --ls)
-    remote_zsh 'J="$HOME/.cache/vmjobs"
-echo "运行中的后台任务："
-'"$TM"' ls 2>/dev/null | sed "s/^/  /" || true
-'"$TM"' ls >/dev/null 2>&1 || echo "  （无）"
-echo "最近的日志（~/.cache/vmjobs）："
-logs=("$J"/*.log(Nom[1,10]))
-(( ${#logs} )) || echo "  （无）"
-for f in $logs; do
-  n=${f:t:r}; last=$(grep "^EXIT=" "$f" | tail -n 1)
-  if '"$TM"' has-session -t "=$n" 2>/dev/null; then s="运行中"; else s="${last:-未结束或被中断}"; fi
-  printf "  %-24s %s\n" "$n" "$s"
-done' nostdin
-    exit $? ;;
+  --ls)    remote n ls; exit $? ;;
+  --clean) remote n clean; exit $? ;;
+
+  --attach)
+    shift; name_and_timeout "$@"
+    remote n attach "$name" "$timeout"; rc=$?
+    [ $rc -eq 255 ] && check_unreachable
+    exit $rc ;;
+
+  --wait)
+    shift; name_and_timeout "$@"
+    remote n wait "$name" "$timeout"; rc=$?
+    [ $rc -eq 255 ] && check_unreachable
+    exit $rc ;;
 
   --log)
     shift; name="${1:-}"; valid_name "$name" || exit 1; shift
@@ -161,40 +392,29 @@ done' nostdin
     while [ $# -gt 0 ]; do
       case "$1" in
         -f) follow=1; shift ;;
-        -n) [ $# -ge 2 ] || { err "-n 后面缺少行数"; exit 1; }; lines="$2"; shift 2 ;;
+        -n) [ $# -ge 2 ] || { err "-n 后面缺少行数"; exit 1; }; valid_num "$2" -n || exit 1; lines="$2"; shift 2 ;;
         *) err "未知参数 $1"; exit 1 ;;
       esac
     done
-    if [ $follow -eq 1 ]; then
-      remote_zsh "tail -n $(q "$lines") -f \"\$HOME/.cache/vmjobs/$name.log\"" nostdin
-    else
-      remote_zsh "tail -n $(q "$lines") \"\$HOME/.cache/vmjobs/$name.log\"" nostdin
-    fi
-    exit $? ;;
-
-  --wait)
-    shift; name="${1:-}"; valid_name "$name" || exit 1
-    remote_zsh "L=\"\$HOME/.cache/vmjobs/$name.log\"
-[ -f \"\$L\" ] || { echo \"没有这个任务：$name\" >&2; exit 1; }
-while $TM has-session -t '=$name' 2>/dev/null; do sleep 2; done
-tail -n 30 \"\$L\"
-code=\$(grep '^EXIT=' \"\$L\" | tail -n 1 | cut -d= -f2)
-exit \${code:-1}" nostdin
+    remote n log "$name" "$lines" "$follow"
     exit $? ;;
 
   --kill)
     shift; name="${1:-}"; valid_name "$name" || exit 1
-    remote_zsh "$TM kill-session -t '=$name' && echo '已结束：$name'" nostdin
+    remote n kill "$name"
     exit $? ;;
+
+  --*) err "未知选项：$1（用 hostrun --help 查看用法）"; exit 1 ;;
 esac
 
 # ---------- 执行命令 ----------
-workdir="$PWD"; detach=""
+workdir="$PWD"; detach=""; tty=0; stdin_mode=i
 while [ $# -gt 0 ]; do
   case "$1" in
     -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
     -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
-    -t) SSH_TTY_OPT="-t"; shift ;;
+    -t) tty=1; shift ;;
+    -n) stdin_mode=n; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -203,7 +423,7 @@ done
 
 if ! hdir=$(to_host "$workdir"); then
   err "工作目录不在共享目录里，宿主机看不到：$workdir"
-  err "请把项目放到 $SHARE_ROOT 下面，或用 -C 指定一个共享路径 / 宿主机路径"
+  err "请先 cd 到共享目录里的项目，或用 -C 指定一个共享路径 / 宿主机路径；和目录无关的命令可以用 ssh $HOST_ALIAS '命令'"
   exit 1
 fi
 
@@ -213,20 +433,48 @@ else
   cmd=""
   for a in "$@"; do cmd="$cmd$(q "$a") "; done
 fi
-job="cd -- $(q "$hdir") || exit 97
-$cmd"
 
-if [ -z "$detach" ]; then
-  remote_zsh "$job"
+# -t：交互式命令，分配终端直接执行，不经过 tmux
+if [ $tty -eq 1 ]; then
+  job_b64=$(printf '%s' "cd -- $(q "$hdir") || exit 97
+$cmd" | base64 | tr -d '\n')
+  # shellcheck disable=SC2029
+  ssh -t "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $job_b64 | base64 --decode)\""
   exit $?
 fi
 
-job_b64=$(printf '%s' "$job" | base64 | tr -d '\n')
-remote_zsh "J=\"\$HOME/.cache/vmjobs\"; N=$detach
-mkdir -p \"\$J\"
-if $TM has-session -t \"=\$N\" 2>/dev/null; then echo \"宿主机上已经有同名任务在运行：\$N\" >&2; exit 4; fi
-printf %s $job_b64 | base64 --decode > \"\$J/\$N.sh\"
-: > \"\$J/\$N.log\"
-$TM new-session -d -s \"\$N\" \"zsh '\$J/\$N.sh' < /dev/null >> '\$J/\$N.log' 2>&1; echo EXIT=\\\$? >> '\$J/\$N.log'\"
-echo \"已在宿主机后台启动：\$N（工作目录 $hdir）\"
-echo \"查看日志：hostrun --log \$N    等待结束：hostrun --wait \$N\"" nostdin
+# -d：后台任务，立刻返回
+if [ -n "$detach" ]; then
+  remote n run "$detach" bg "$(b64 "$hdir")" "$(b64 "$cmd")" "$(b64 "$VM_NAME")"; rc=$?
+  [ $rc -eq 255 ] && check_unreachable
+  exit $rc
+fi
+
+# 前台：任务在宿主机的 tmux 里跑，这里只是跟着输出
+name="${HOSTRUN_FG_NAME:-fg-$(date +%H%M%S)-$$}"
+valid_name "$name" || exit 1
+SSH_PID=""
+on_int() {
+  trap - INT
+  [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
+  remote n kill "$name" >/dev/null 2>&1
+  exit 130
+}
+on_term() {
+  trap - TERM HUP
+  [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
+  err "本地被中断，任务还在宿主机上运行：$name"
+  err "接回输出：hostrun --attach $name    结束任务：hostrun --kill $name"
+  exit 143
+}
+trap on_int INT
+trap on_term TERM HUP
+# ssh 放到后台再 wait：这样收到信号时 trap 能立刻执行，不用等 ssh 结束。<&0 让后台的 ssh 仍然读得到标准输入
+nflag=""; [ "$stdin_mode" = n ] && nflag="-n"
+# shellcheck disable=SC2029,SC2086
+ssh $nflag "$HOST_ALIAS" "exec zsh -c \"\$(printf %s $REMOTE_B64 | base64 --decode)\" hostjob run $name fg $(b64 "$hdir") $(b64 "$cmd") $(b64 "$VM_NAME")" <&0 &
+SSH_PID=$!
+wait "$SSH_PID"; rc=$?
+trap - INT TERM HUP
+[ $rc -eq 255 ] && check_unreachable
+exit $rc

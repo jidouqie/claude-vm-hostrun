@@ -1,16 +1,18 @@
 # claude-vm-hostrun
 
-让 Claude 在 Parallels 虚拟机里运行，环境干净、可以随时回滚；耗时、吃 CPU、占内存的任务通过 SSH 交给物理宿主机执行，没有虚拟化带来的性能损耗。
+让 Claude 在虚拟机里运行，环境干净、可以随时回滚；耗时、吃 CPU、占内存的任务通过 SSH 交给物理宿主机执行，没有虚拟化带来的性能损耗。
 
 ```
-┌──────────── 虚拟机（macOS，Parallels）────────────┐        ┌──────────── 物理宿主机（macOS）────────────┐
-│ Claude Code / 插件 / MCP / 各种实验               │  SSH   │ 真正跑任务：构建、测试、渲染、推理、爬虫…  │
-│ 读代码、改代码、git                              │ ─────▶ │ tmux 托管长任务，日志写到 ~/.cache/vmjobs   │
-│ hostrun：自动把当前目录换算成宿主机路径再下发      │        │                                            │
-│                                                  │        │                                            │
-│ /Volumes/My Shared Files/Home/…  ◀── 同一份文件 ──▶  ~/…（宿主机主目录）                            │
-└──────────────────────────────────────────────────┘        └────────────────────────────────────────────┘
+┌──────────────── 虚拟机（macOS）────────────────┐        ┌──────────── 物理宿主机（macOS）────────────┐
+│ Claude Code / 插件 / MCP / 各种实验            │  SSH   │ 真正跑任务：构建、测试、渲染、推理、爬虫…  │
+│ 读代码、改代码、git                           │ ─────▶ │ 所有任务都在 tmux 里：中断后还在，可以接回 │
+│ hostrun：自动把当前目录换算成宿主机路径再下发   │        │ 环境变量和终端里一致                       │
+│                                               │        │                                            │
+│ /Volumes/My Shared Files/Home/…  ◀── 同一份文件 ──▶  ~/…（宿主机主目录）                         │
+└───────────────────────────────────────────────┘        └────────────────────────────────────────────┘
 ```
+
+在 Parallels Desktop（macOS 虚拟机 + macOS 宿主机，Apple 芯片）上开发和实测。UTM、Tart 等其他虚拟机软件见「常见问题」。
 
 ## 解决的痛点
 
@@ -19,25 +21,28 @@
 1. **直接在真机上跑 Claude，环境会越来越乱。** Claude 会装各种全局工具、插件和 MCP 服务，改 shell 配置，试各种依赖版本。时间一长，真机上堆满来源不明的东西，出了问题也说不清是谁改的，更没法一键还原。
 2. **把 Claude 关进虚拟机，环境干净了，性能却打了折扣。** 编译、跑测试、视频渲染、模型推理这些重活在虚拟机里明显更慢，内存也要和宿主机分着用。机器越好，浪费越明显。
 3. **现有的隔离方案大多是二选一。** 要么让 Claude 和计算都在真机上跑（快但乱），要么都在虚拟机或容器里跑（干净但慢）。很少有方案把两者拆开。
-4. **自己手动拆开也很麻烦。** 用 SSH 把命令发到宿主机，每次都要换算路径；非交互的 SSH 会话找不到 brew、node；任务一断线就停；每台新虚拟机都要从头配一遍。
+4. **自己手动拆开也很麻烦。** 用 SSH 把命令发到宿主机，每次都要换算路径；非交互的 SSH 会话找不到 brew、node，环境变量也不全；任务一断线就丢；每台新虚拟机都要从头配一遍。
 
 ## 方案
 
 把「Claude 在哪里运行」和「计算在哪里执行」拆开：
 
-- **Claude 运行在虚拟机里。** Claude 本身、它的插件、MCP、配置和各种试验都只留在虚拟机里。弄乱了，回滚 Parallels 快照就行，物理机不受影响。
+- **Claude 运行在虚拟机里。** Claude 本身、它的插件、MCP、配置和各种试验都只留在虚拟机里。弄乱了，回滚快照就行，物理机不受影响。
 - **重活交给物理机执行。** 编译、测试、渲染、推理、装依赖这些耗时或吃资源的任务，通过 SSH 在物理机上原生执行，没有虚拟化损耗。
-- **两边看到同一份文件。** 宿主机的主目录共享进虚拟机。虚拟机里改的代码，物理机上直接能编译；物理机生成的产物，虚拟机里立刻能看到，不需要拷贝。
-- **`hostrun` 把下发变成一条命令。** 它自动把虚拟机路径换算成宿主机路径（Finder 替身也能识别），并原样返回输出和退出码。长任务用 `-d` 放进宿主机的 tmux，SSH 断开也不会停。
-- **全局规则让 Claude 自己判断。** 配置脚本会往虚拟机的 `~/.claude/CLAUDE.md` 写一段规则：哪些操作该交给宿主机、怎么换算路径、怎么下发。之后这台虚拟机上的每个 Claude 会话都会自动遵守，不用每次提醒。
-- **新虚拟机可以一键复刻。** 运行一次 `setup-vm.sh` 就能配好，也可以把 `REPLICATE.md` 交给虚拟机里的 Claude，让它照着配。整个过程只有「把公钥装到宿主机」这一步需要人手动操作。
+- **两边看到同一份文件。** 宿主机的主目录（或其中几个目录）共享进虚拟机。虚拟机里改的代码，物理机上直接能编译；物理机生成的产物，虚拟机里立刻能看到，不需要拷贝。
+- **`hostrun` 把下发变成一条命令。** 它自动把虚拟机路径换算成宿主机路径（符号链接、Finder 替身都能识别），输出和退出码原样返回。
+- **任务不会因为断线或超时丢掉。** 所有任务都跑在宿主机的 tmux 里，前台模式只是跟着看输出。本地被中断、Claude 的命令工具超时、SSH 断开，任务都继续运行，可以用 `hostrun --ls` 找到、用 `--attach` 接回输出和退出码。
+- **SSH 下的环境和终端里一致。** 配置时把宿主机终端里的 PATH 和环境变量（Homebrew 镜像、conda、LANG 等）存一份快照，通过 SSH 执行的命令也能用上。
+- **规则让 Claude 自己判断。** 配置脚本往虚拟机的 `~/.claude/CLAUDE.md` 写一小段核心规则（哪些操作交给宿主机、宿主机上的事自己做），并安装一个按需加载的 skill，里面是详细用法和排错。之后这台虚拟机上的每个 Claude 会话都会自动遵守。
+- **新虚拟机可以一键复刻。** 运行一次 `setup-vm.sh` 就能配好，也可以把 `REPLICATE.md` 交给虚拟机里的 Claude，让它照着配。整个过程只有「把公钥装到宿主机」和「设置 umask」需要人手动操作。
 
 | 目标 | 怎么实现 |
 |---|---|
 | Claude 运行环境干净 | Claude、它装的工具、插件、配置和试验都只留在虚拟机里，可以用快照随时回滚 |
 | 不损失性能 | 重活通过 SSH 在物理机上原生执行 |
-| 文件不用来回拷 | 共享主目录，两边是同一份文件 |
-| 断线不丢任务 | 长任务放进宿主机的 tmux，日志随时可查，结束时记录退出码 |
+| 文件不用来回拷 | 共享目录，两边是同一份文件 |
+| 断线、超时不丢任务 | 所有任务都在宿主机的 tmux 里，可以接回 |
+| 环境一致 | PATH 和环境变量取自宿主机终端的快照 |
 | 不弄乱宿主机已有配置 | 脚本只改动带 `claude-vm-hostrun` 标记的那一段，可以重复运行 |
 
 ## 和同类方案的区别
@@ -55,15 +60,18 @@
 这套方案隔离的是 **Claude 自己的运行环境**，并不是一个安全沙箱：
 
 - 通过 `ssh host` 下发的命令，以宿主机登录用户的权限执行，能做的事情和你在宿主机上打开终端一样多。
-- 共享进来的宿主机主目录在虚拟机里是可读写的。
+- 共享进来的宿主机目录在虚拟机里是可读写的。共享整个主目录时，虚拟机也读得到 `~/.ssh`、`~/.aws` 这类凭据；想收窄的话只共享需要的目录，见「常见问题」。
 - 所以，虚拟机里 Claude 的权限设置（auto 模式、允许清单）同样决定了它能对宿主机做什么。
+- 虚拟机的快照救不了宿主机：Claude 在宿主机上做的改动是真实的，建议宿主机开着 Time Machine。
 
-宿主机只会多出这些东西：tmux（Homebrew 安装）、`~/.zshenv` 里一段带标记的 PATH 配置、`~/.ssh/authorized_keys` 里每台虚拟机各一行公钥，以及 `~/.cache/vmjobs/` 日志目录。
+宿主机只会多出这些东西：tmux（Homebrew 安装）、`~/.zshenv` 里一段带标记的配置（PATH 和环境变量快照）、`~/.ssh/authorized_keys` 里每台虚拟机各一行公钥，以及 `~/.cache/vmjobs/` 任务日志目录。
+
+环境变量快照会把你在 `~/.zshrc` 里导出的变量原样写进 `~/.zshenv`。如果其中有 API 密钥，它们会多出现在一个文件里（同一台机器、同一个用户）。
 
 ## 快速开始（新虚拟机）
 
 前提：
-1. 用 Parallels，网络选「共享网络」（默认设置），并在共享里开启宿主机主目录（默认就是 `Home`）。
+1. 虚拟机能访问宿主机的 22 端口，并且把宿主机的主目录共享进了虚拟机。Parallels 的默认设置（共享网络 + 共享主目录）就满足。
 2. 宿主机：「系统设置 → 通用 → 共享 → 远程登录」打开；点 ⓘ，勾选「允许远程用户完全磁盘访问」。
 
 在虚拟机终端里运行（第一次运行会生成密钥，并告诉你怎么装公钥）：
@@ -84,25 +92,32 @@ sudo launchctl config user umask 002
 
 > 按 `/Volumes/My Shared Files/Home/code/claude-vm-hostrun/REPLICATE.md` 把这台虚拟机配好。
 
+以后宿主机 IP 变了、在宿主机上装了新工具或改了环境变量，重新运行一次 `setup-vm.sh` 就行。不带参数时它会沿用上一次的设置。
+
 ## hostrun 用法
 
-`setup-vm.sh` 会把 `hostrun` 装到虚拟机的 `~/.local/bin/`。它会把当前目录自动换算成宿主机路径，然后在宿主机上执行：
+`setup-vm.sh` 会把 `hostrun` 装到虚拟机的 `~/.local/bin/`。它把当前目录自动换算成宿主机路径，然后在宿主机上执行：
 
 ```bash
 cd "/Volumes/My Shared Files/Home/code/某项目"
 hostrun npm run build              # 前台执行，输出和退出码原样返回
-hostrun 'npm ci && npm test'        # 一整串 shell 命令用引号括起来
-hostrun -d build npm run build      # 后台放进宿主机 tmux，会话名 build
-hostrun --log build                   # 看日志（-f 持续跟踪）
-hostrun --wait build                  # 等它跑完，打印结尾日志和退出码
-hostrun --ls                          # 列出宿主机上的后台任务
-hostrun --kill build                  # 结束任务
-hostrun --path ~/Desktop/code         # 把虚拟机路径换算成宿主机路径（支持 Finder 替身）
-hostrun -C /Users/<宿主机用户>/code/x make   # 指定工作目录（共享路径或宿主机路径都可以）
-hostrun --fixperms 某目录             # 让共享目录里的文件对组可写，修复宿主机上的 Permission denied
+hostrun 'npm ci && npm test'       # 一整串 shell 命令用引号括起来
+hostrun -d build npm run build     # 后台执行，立刻返回，任务名 build
+hostrun --wait build -T 300        # 等它跑完，最多等 300 秒（超时返回 124，任务继续跑）
+hostrun --log build                # 看日志（-f 持续跟踪）
+hostrun --ls                       # 列出宿主机上运行中和最近结束的任务
+hostrun --attach 任务名            # 接回一个任务：从头输出并跟到结束，返回它的退出码
+hostrun --kill build               # 结束任务
+hostrun --clean                    # 删除已结束任务的日志
+hostrun --path ~/Desktop/code      # 把虚拟机路径换算成宿主机路径
+hostrun --fixperms 某目录          # 让共享目录里的文件对组可写，修复宿主机上的 Permission denied
+hostrun -t htop                    # 交互式命令：分配终端直接执行
 ```
 
-当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。
+- **前台命令被中断或超时后，任务不会停。** 用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `--attach` 接回，或 `--kill` 结束。在终端里按 Ctrl-C 则会同时结束宿主机上的任务。
+- 标准输入会转发给前台命令，所以 `hostrun 'bash -s' < 脚本.sh` 可以运行宿主机看不到的脚本。在 `while read` 循环里调用时加 `-n`。
+- 当前目录如果不在共享目录里，宿主机是看不到的，`hostrun` 会直接报错，不会在错误的目录里执行。和目录无关的命令可以用 `ssh host '命令'`。
+- 任务的记录在宿主机的 `~/.cache/vmjobs/`：前台任务结束 10 分钟后自动清理，后台任务的日志保留 7 天。
 
 ## 共享目录的文件权限
 
@@ -123,15 +138,35 @@ hostrun --fixperms 某目录             # 让共享目录里的文件对组可�
 在 Parallels 的「共享网络」模式下，宿主机在虚拟网络里的地址（默认 `10.211.55.2`）是 Parallels 网络配置里写死的，不是 DHCP 分配的。可以在宿主机上运行 `prlsrvctl net info Shared` 确认。
 - 不会变：重启宿主机或虚拟机、休眠唤醒、换 Wi-Fi、宿主机在局域网里的 IP 变了、平常升级 Parallels。
 - 会变：在 Parallels 里改了共享网络的网段或点了「恢复默认」、把虚拟机网络改成「桥接」或「仅主机」、卸载重装 Parallels。
-- 变了的话，重新运行一次 `setup-vm.sh`，它会根据虚拟机的默认网关重新探测。
+- 变了的话，重新运行一次 `setup-vm.sh`，它会重新探测。
 
 虚拟机自己的地址是 DHCP 分配的，理论上可能变，但整套方案只连宿主机，不依赖虚拟机的地址。
+
+**支持 Parallels 以外的虚拟机软件吗？**
+只在 Parallels 上实测过。脚本对其他软件做了这些适配，但没有验证：
+- 宿主机地址：先试默认网关所在网段的 `.2`（Parallels），再试网关本身（UTM、Tart 等基于 Apple 虚拟化框架的 NAT，宿主机就是网关）。都不对就用 `--host-ip` 指定。
+- 共享目录：挂载位置不是 `/Volumes/My Shared Files/Home` 时，用 `--share 路径` 或 `--map 虚拟机路径=宿主机路径` 指定。
+- 宿主机和虚拟机都需要是 macOS（脚本用到了 zsh、`launchctl`、macOS 版的 `stat`）。
+
+**只想共享部分目录，不共享整个主目录？**
+可以。在虚拟机软件里只共享需要的目录（比如 `code` 和桌面），然后告诉脚本对应关系：
+
+```bash
+bash setup-vm.sh --share '' --host-user 宿主机用户名 \
+  --map "/Volumes/My Shared Files/code=/Users/宿主机用户名/code" \
+  --map "/Volumes/My Shared Files/Desktop=/Users/宿主机用户名/Desktop"
+```
+
+这样虚拟机读不到宿主机的 `~/.ssh`、`~/.aws` 等目录。代价是：公钥只能在宿主机终端里安装；宿主机用户名要手动指定。注意改共享设置会改变项目在虚拟机里的路径。
+
+**宿主机上能用的命令，hostrun 里说找不到？**
+通过 SSH 执行的命令用的是配置时存下来的 PATH 和环境变量快照。之后在宿主机上装了新工具、改了 `~/.zshrc`，要重新运行一次 `setup-vm.sh` 刷新。临时想用完整的终端环境，可以 `hostrun 'zsh -lic "命令"'`。
 
 **虚拟机该分多少内存和 CPU？**
 重活都交给宿主机后，虚拟机只需要满足 Claude 本身的开销。实测只开一两个会话时，Claude 应用约 1.5–2 GB，整个虚拟机实际占用约 5 GB。
 - 需要注意：分给 macOS 虚拟机的内存，它会拿来做文件缓存，基本不会还给宿主机。分得越多，宿主机跑重活时能用的就越少。
 - 建议：一般用法给 6 GB、4 核；会同时开几个会话、用内置浏览器、跑子代理，给 8 GB、6 核；宿主机内存宽裕的话，多留一些余量也没问题。
-- 修改需要先把虚拟机**关机**（不是重启），再到 Parallels 的「配置 → 硬件 → CPU 与内存」里调整。
+- 修改需要先把虚拟机**关机**（不是重启），再到虚拟机软件的硬件配置里调整。
 
 **虚拟机里原来装的开发环境要不要删？**
 判断标准：Claude 自己运行要用的、轻量的留下；吃算力的、宿主机已经有的可以删。
@@ -145,8 +180,8 @@ SSH 会话读不到宿主机的钥匙串，也弹不出图形界面的授权窗�
 
 git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 密钥，并且没有设置密码短语（用 `hostrun 'ssh -T git@github.com'` 测试），把仓库的远程地址改成 SSH 形式（`git@github.com:用户/仓库.git`），就能通过 `hostrun git push` 推送，不需要钥匙串。
 
-**共享目录里的文件在宿主机上为什么归 root？**
-见上面的「共享目录的文件权限」。
+**多台虚拟机可以共用一台宿主机吗？**
+可以。每台虚拟机有自己的一把密钥（公钥注释是 `claude-vm-hostrun:<虚拟机名>`，方便单独撤销）。`hostrun --ls` 会显示每个任务来自哪台虚拟机。后台任务名是所有虚拟机共用的，起名时避免重复。
 
 ## 踩过的坑
 
@@ -159,12 +194,15 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 | Claude 桌面版的文件工具不读 `~/.zshenv` | 文件工具新建的文件仍然是 `-rw-r--r--`，宿主机写不了 | 用 `launchctl` 给图形界面 App 设置 umask，并重启虚拟机 |
 | SSH 会话读不到钥匙串 | `gh`、https 方式的 git 推送在 `hostrun` 里显示「未登录」 | git 改用 SSH 地址；真正只能靠钥匙串的操作（建仓库、改可见性），才请用户在宿主机上做 |
 | 在 Claude 输入框里用 `!` 运行命令 | 命令在虚拟机里执行，`~` 是虚拟机自己的主目录，找不到宿主机上的项目 | 宿主机上的事交给 Claude 用 `hostrun` 做 |
-| 前台命令被中断后变成孤儿进程 | `hostrun npm run build` 超时或被中断，本地的 ssh 退出了，宿主机上的进程还在跑，`--ls` 里也看不到 | 预计超过一分钟的命令一律用 `hostrun -d`；孤儿进程用 `ssh host 'pgrep -fl 关键字'` 找出来再结束 |
+| 前台命令被中断后变成孤儿进程 | 早期版本直接用 ssh 执行：`hostrun npm run build` 超时后，本地的 ssh 退出了，宿主机上的进程还在跑，看不到也接不回 | 所有任务都放进宿主机的 tmux，前台只是跟着看输出；中断后用 `--ls`、`--attach`、`--kill` 管理 |
+| SSH 下的环境变量不全 | 只有 PATH 和终端里一致，Homebrew 镜像、conda、LANG 等变量没带上，`brew install` 走了默认源 | 配置时把终端里导出的环境变量也存进快照 |
+| 设置了 UTF-8 的 LANG 之后脚本出错 | `"$CPU，$NCPU 核"` 报 `unbound variable`：UTF-8 环境下，bash 3.2 把变量名后面紧跟的中文标点当成了变量名的一部分 | 变量后面紧跟非 ASCII 字符时一律写成 `${变量}`；`tests/test-local.sh` 里的 shellcheck 和回归测试会把关 |
+| 快照把自己读了回来 | 第二次运行时，旧快照里的变量被当成「终端里的环境」再存一遍，删掉的变量永远删不掉 | 读取终端环境时用 `env -i` 启动干净的 shell，并让旧快照段不生效 |
 | 配置文件里的标记不成对 | 只剩开始标记、没有结束标记时，重跑脚本会把标记后面的内容全部删掉 | 脚本改写前先检查标记是否成对，不成对就停下来，不改文件 |
-| 后台任务和用户自己的 tmux 混在一起 | `hostrun --kill dev` 可能结束用户自己叫 `dev` 的 tmux 会话 | 后台任务改用独立的 tmux 服务（`tmux -L vmjobs`） |
+| 后台任务和用户自己的 tmux 混在一起 | `hostrun --kill dev` 可能结束用户自己叫 `dev` 的 tmux 会话 | 任务改用独立的 tmux 服务（`tmux -L vmjobs`），并且不读用户的 tmux 配置 |
 | 参数以 `=` 开头 | `hostrun test a == b` 报 `= not found`：zsh 把 `==` 当成命令路径去展开 | 参数统一用单引号转义，不用 `printf %q` |
 | 用符号链接进入共享目录 | 在 `~/code`（指向共享目录的符号链接）下运行 hostrun，报「宿主机看不到」 | 换算路径前先解析符号链接 |
-| SSH 下的环境变量不全 | 只有 PATH 和终端里一致，Homebrew 镜像、conda 等变量没带上，`brew install` 走了默认源 | 依赖这些变量的命令用 `hostrun 'zsh -lic "命令"'` |
+| bash 的 trap 要等子进程结束才执行 | 本地收到终止信号后，「任务还在运行」的提示要等 ssh 跑完才打印，已经晚了 | ssh 放到后台再 `wait`，信号一到 trap 立刻执行 |
 | 管理子命令和真实命令重名 | 早期的 `hostrun ls -la` 被当成「列出后台任务」 | 管理功能统一改成 `--ls`、`--log` 这类以 `--` 开头的参数 |
 | 通过 stdin 把脚本传给 `bash -s` | 脚本里的子进程读 stdin 时，会把后面的脚本吞掉 | 脚本用 base64 编码后，通过命令行参数传过去 |
 | Homebrew 的依赖关系记录不全 | `brew deps` 没列出 node 实际链接的库，手动按清单删会把 node 弄坏 | 只卸载顶层的包，再运行 `brew autoremove` |
@@ -175,16 +213,33 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 |---|---|
 | `REPLICATE.md` | 写给虚拟机里的 Claude 的复刻步骤，读完就能照做 |
 | `scripts/setup-vm.sh` | 虚拟机端一键配置，可以重复运行 |
-| `scripts/setup-host.sh` | 宿主机端配置（装 tmux、补 PATH），由 `setup-vm.sh` 通过 SSH 自动执行 |
-| `scripts/hostrun` | 任务下发工具 |
-| `scripts/verify.sh` | 端到端自检 |
-| `templates/CLAUDE.md.tmpl` | 写入虚拟机 `~/.claude/CLAUDE.md` 的全局规则模板 |
+| `scripts/setup-host.sh` | 宿主机端配置（装 tmux、存 PATH 和环境变量快照），由 `setup-vm.sh` 通过 SSH 自动执行 |
+| `scripts/hostrun` | 任务下发工具。宿主机上运行的那部分逻辑也在这个文件里，每次随命令一起发过去，宿主机上不用安装 |
+| `scripts/verify.sh` | 端到端自检（需要连宿主机） |
+| `tests/test-local.sh` | 本地测试：语法、路径换算、参数转义、配置段改写、shellcheck（不需要连宿主机） |
+| `templates/CLAUDE.md.tmpl` | 写入虚拟机 `~/.claude/CLAUDE.md` 的核心规则模板 |
+| `templates/SKILL.md.tmpl` | 安装到虚拟机 `~/.claude/skills/claude-vm-hostrun/` 的 skill 模板：详细用法和排错，按需加载 |
+
+## 开发
+
+- 脚本要兼容 macOS 自带的 `/bin/bash` 3.2。
+- 改完后先跑本地测试，再跑端到端自检：
+
+```bash
+hostrun bash tests/test-local.sh
+```
+
+```bash
+bash scripts/verify.sh
+```
+
+本地测试里的 shellcheck 需要宿主机上装了它（`brew install shellcheck`），没装会跳过。
 
 ## 卸载
 
 在虚拟机里：
 - 删除 `~/.ssh/config` 中 `claude-vm-hostrun` 标记之间的内容。
-- 删除 `~/.claude/CLAUDE.md` 中 `claude-vm-hostrun` 标记之间的内容。
+- 删除 `~/.claude/CLAUDE.md` 中 `claude-vm-hostrun` 标记之间的内容，以及 `~/.claude/skills/claude-vm-hostrun/` 目录。
 - 删除 `~/.local/bin/hostrun`、`~/.config/claude-vm-hostrun/`、`~/.ssh/id_<别名>*`。
 - 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。如果不再需要，运行 `sudo launchctl config user umask 022` 恢复默认值。
 
@@ -192,3 +247,7 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 - 删除 `~/.zshenv` 中 `claude-vm-hostrun` 标记之间的内容。
 - 删除 `~/.ssh/authorized_keys` 里注释为 `claude-vm-hostrun:<虚拟机名>` 的那一行。
 - 不需要的话执行 `brew uninstall tmux`，并删除 `~/.cache/vmjobs`。
+
+## 许可证
+
+[MIT](LICENSE)

@@ -23,6 +23,10 @@ for f in "$REPO"/scripts/hostrun "$REPO"/scripts/*.sh "$REPO"/tests/*.sh; do
   if "$BASH_BIN" -n "$f" 2>/dev/null; then pass "$(basename "$f")"; else fail "语法错误：$f"; fi
 done
 
+echo "== 变量名后面紧跟非 ASCII 字符（UTF-8 下 bash 3.2 和 zsh 会解析错，要写成 \${变量}）"
+BAD=$(grep -nE '\$[A-Za-z_][A-Za-z0-9_]*[^ -~[:space:]]' "$REPO"/scripts/hostrun "$REPO"/scripts/*.sh "$REPO"/tests/*.sh 2>/dev/null | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' | head -5)
+if [ -z "$BAD" ]; then pass "没有这种写法"; else fail "发现这种写法：$BAD"; fi
+
 echo "== 路径换算"
 mkdir -p "$T/share/Home/code/proj" "$T/share/Home/a b" "$T/share/extra/x" "$T/other"
 ln -s "$T/share/Home/code" "$T/link"

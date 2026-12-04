@@ -103,14 +103,18 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 
 ## SSH 下做不到的事，以及替代办法
 
-SSH 会话读不到宿主机的钥匙串，也弹不出图形界面的授权窗口。遇到「未登录」「User interaction is not allowed」时，**先找替代路径，不要直接让用户去宿主机终端操作**：
+{{KEYCHAIN_NOTE}}
+
+钥匙串模式（`setup-vm.sh --keychain on`）的原理：任务用的 tmux 服务由宿主机上的 LaunchAgent（`com.claude-vm-hostrun.tmux`）在桌面登录会话里启动，所以 `hostrun` 的任务和宿主机终端一样能读钥匙串。前提是宿主机有人登录着桌面；宿主机重启后还没登录桌面时，任务会退回到读不到钥匙串的状态，`hostrun` 会给出提醒。`hostrun --ls` 第一行会显示当前状态。
+
+直接用 `ssh {{HOST_ALIAS}} '…'` 运行的命令始终读不到钥匙串，也弹不出图形界面的授权窗口。遇到「未登录」「User interaction is not allowed」「keychain access blocked」时：先确认是不是没走 `hostrun`；钥匙串模式没开或宿主机没登录桌面时，**先找替代路径，不要直接让用户去宿主机终端操作**：
 
 | 操作 | 替代办法 |
 |---|---|
 | git push / pull / clone | 走宿主机的 GitHub SSH 密钥。`hostrun 'ssh -T git@github.com'` 测试；远程地址改成 `git@github.com:用户/仓库.git` |
-| `gh` 显示未登录 | 只读操作可以改用 git 命令；建仓库、改可见性确实需要 `gh` 登录，请用户在宿主机上做这一步 |
+| `gh` 显示未登录 | 改用 `hostrun gh …`（钥匙串模式下可用）；没开钥匙串模式时，只读操作可以改用 git 命令 |
 | 需要 token 的命令行工具 | 看它是否支持配置文件或环境变量认证 |
-| 飞书 `lark-cli` 报 `keychain access blocked` | 它的密钥在钥匙串里。需要用户在宿主机的终端里运行一次 `lark-cli config keychain-downgrade`，把密钥改存到本地文件（代价是这个用户下的任何程序都能读到）。这是安全设置上的取舍，由用户决定并执行 |
+| 飞书 `lark-cli` 报 `keychain access blocked` | 改用 `hostrun lark-cli …` 或转发命令（钥匙串模式下可用） |
 | `sudo`、网页登录、验证码 | 必须用户本人操作 |
 | 系统设置、隐私授权、`authorized_keys` | 必须用户本人操作 |
 

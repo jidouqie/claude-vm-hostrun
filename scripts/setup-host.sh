@@ -6,7 +6,17 @@
 #      PATH 和导出的环境变量（Homebrew 镜像、conda、LANG、各种 *_HOME 等）都取自交互登录 shell 的实际值。
 #      在 ~/.zshrc 里改了环境变量之后，重新运行一次本脚本（或虚拟机里的 setup-vm.sh）刷新快照
 #   3. 建好后台任务日志目录 ~/.cache/vmjobs
+#   4. 可选（--keychain on）：装一个登录后自动启动的 LaunchAgent，让任务用的 tmux 服务运行在桌面登录会话里。
+#      这样通过 hostrun 运行的任务能和终端里一样读钥匙串（gh、lark-cli 等的登录状态）。--keychain off 卸载它
 set -u
+
+KEYCHAIN=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keychain) KEYCHAIN="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
 
 BEGIN_MARK='# >>> claude-vm-hostrun >>>'
 END_MARK='# <<< claude-vm-hostrun <<<'
@@ -152,6 +162,70 @@ fi
 # ---------- 3. 日志目录 ----------
 mkdir -p "$HOME/.cache/vmjobs"
 
+# ---------- 4. 钥匙串：tmux 服务运行在桌面登录会话里 ----------
+LABEL=com.claude-vm-hostrun.tmux
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+TCONF="$HOME/.config/claude-vm-hostrun/tmux.conf"
+GUI_DOMAIN="gui/$(id -u)"
+HOST_KEYCHAIN=0
+case "$KEYCHAIN" in
+  on)
+    if [ -z "$TMUX_BIN" ]; then
+      log "警告：没有 tmux，没法启用钥匙串访问"
+    elif ! launchctl print "$GUI_DOMAIN" >/dev/null 2>&1; then
+      log "警告：宿主机现在没有桌面登录会话（没人登录桌面），没法启用钥匙串访问。登录桌面后重新运行"
+    else
+      mkdir -p "$(dirname "$TCONF")" "$HOME/Library/LaunchAgents"
+      # exit-empty off：没有任务时 tmux 服务也不退出
+      printf '%s\n' '# claude-vm-hostrun：任务用的 tmux 服务（tmux -L vmjobs）的配置' 'set -s exit-empty off' > "$TCONF"
+      NEW=$(mktemp)
+      cat > "$NEW" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- claude-vm-hostrun：登录桌面后启动任务用的 tmux 服务，让 hostrun 的任务能读钥匙串。卸载：setup-vm.sh --keychain off -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$TMUX_BIN</string><string>-L</string><string>vmjobs</string>
+    <string>-f</string><string>$TCONF</string><string>-D</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+EOF
+      # 内容没变、服务也在运行时什么都不做，避免打断正在跑的任务
+      if cmp -s "$NEW" "$PLIST" && launchctl print "$GUI_DOMAIN/$LABEL" 2>/dev/null | grep -q 'state = running'; then
+        rm -f "$NEW"
+      else
+        mv "$NEW" "$PLIST"
+        launchctl bootout "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1 || true
+        # 从 SSH 启动的旧 tmux 服务读不到钥匙串；没有任务在跑时换掉它
+        if "$TMUX_BIN" -L vmjobs ls >/dev/null 2>&1; then
+          log "注意：已有任务在旧的 tmux 服务里运行，等它们结束后重新运行本脚本，钥匙串才会生效"
+        fi
+        launchctl bootstrap "$GUI_DOMAIN" "$PLIST" >/dev/null 2>&1 || log "警告：launchctl bootstrap 失败"
+        sleep 1
+      fi
+      if launchctl print "$GUI_DOMAIN/$LABEL" 2>/dev/null | grep -q 'state = running'; then
+        HOST_KEYCHAIN=1
+        log "钥匙串：任务用的 tmux 服务运行在桌面登录会话里（LaunchAgent ${LABEL}）"
+      else
+        log "警告：LaunchAgent 没有运行起来"
+      fi
+    fi ;;
+  off)
+    if [ -f "$PLIST" ]; then
+      launchctl bootout "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1 || true
+      rm -f "$PLIST" "$TCONF"
+      log "钥匙串：已卸载 LaunchAgent $LABEL"
+    fi ;;
+esac
+
 # ---------- 结果（setup-vm.sh 会解析这几行）----------
 CPU=$(sysctl -n machdep.cpu.brand_string)
 NCPU=$(sysctl -n hw.ncpu)
@@ -159,3 +233,6 @@ MEM_GB=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
 echo "HOST_HOME=$HOME"
 echo "HOST_SPEC=${CPU}，$NCPU 核，$MEM_GB GB 内存"
 echo "HOST_HAS_TMUX=$([ -n "$TMUX_BIN" ] && echo 1 || echo 0)"
+# 不管这次有没有改动，都报告实际状态
+launchctl print "$GUI_DOMAIN/$LABEL" 2>/dev/null | grep -q 'state = running' && HOST_KEYCHAIN=1
+echo "HOST_KEYCHAIN=$HOST_KEYCHAIN"

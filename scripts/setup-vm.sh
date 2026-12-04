@@ -17,6 +17,7 @@ HOST_IP=""
 HOST_USER=""
 SHARE_ROOT=""; SHARE_SET=0
 MAPS=(); MAPS_SET=0
+KEYCHAIN=""
 WRITE_CLAUDE_MD=1
 FORCE=0
 
@@ -32,6 +33,9 @@ usage() {
   --map VM=HOST      额外的共享目录：虚拟机路径=宿主机路径，可以写多次。
                      例如只共享了 code 目录：--share '' --map "/Volumes/My Shared Files/code=/Users/me/code"
   --clear-maps       清掉以前用 --map 设置的额外共享目录
+  --keychain on|off  让 hostrun 的任务能读宿主机的钥匙串（gh、lark-cli 等的登录状态）。
+                     做法是让任务用的 tmux 服务运行在宿主机的桌面登录会话里。
+                     默认不启用；设置过一次之后会记住，不写这个参数时沿用上次
   --no-claude-md     不改写 ~/.claude/CLAUDE.md，也不安装 skill
   --force            不是虚拟机也继续
   -h, --help         显示帮助
@@ -56,6 +60,10 @@ while [ $# -gt 0 ]; do
       case "$2" in /*=/*) ;; *) die 1 "--map 的格式是 虚拟机路径=宿主机路径，两边都要是绝对路径：$2" ;; esac
       MAPS[${#MAPS[@]}]="$2"; MAPS_SET=1; shift 2 ;;
     --clear-maps) MAPS=(); MAPS_SET=1; shift ;;
+    --keychain)
+      need "$@"
+      case "$2" in on|off) KEYCHAIN="$2" ;; *) die 1 "--keychain 后面要写 on 或 off：$2" ;; esac
+      shift 2 ;;
     --no-claude-md) WRITE_CLAUDE_MD=0; shift ;;
     --force) FORCE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -64,14 +72,14 @@ while [ $# -gt 0 ]; do
 done
 
 # ---------------------------------------------------------------- 沿用上一次的设置
-P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=()
+P_FOUND=0; P_ALIAS=""; P_USER=""; P_SHARE=""; P_MAPS=(); P_KEYCHAIN=""
 load_prev() {
-  local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME=""
+  local HOST_ALIAS="" HOST_IP="" HOST_HOME="" SHARE_ROOT="" REPO="" HOST_USER="" VM_NAME="" KEYCHAIN=""
   local SHARE_MAPS
   SHARE_MAPS=()
   # shellcheck disable=SC1091
   . "$CONF_DIR/env" || return 1
-  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT
+  P_FOUND=1; P_ALIAS=$HOST_ALIAS; P_USER=$HOST_USER; P_SHARE=$SHARE_ROOT; P_KEYCHAIN=$KEYCHAIN
   P_MAPS=( ${SHARE_MAPS[@]+"${SHARE_MAPS[@]}"} )
 }
 [ -f "$CONF_DIR/env" ] && load_prev
@@ -84,6 +92,8 @@ if [ $SHARE_SET -eq 0 ]; then
   fi
 fi
 if [ $MAPS_SET -eq 0 ]; then MAPS=( ${P_MAPS[@]+"${P_MAPS[@]}"} ); fi
+# 没指定时沿用上次；上次也没设置过就不去动宿主机上的钥匙串设置
+[ -n "$KEYCHAIN" ] || KEYCHAIN=${P_KEYCHAIN:-}
 
 # 把 BLOCK_FILE 的内容（含首尾标记行）写进 FILE：已有同标记段则原地替换，没有则追加到末尾
 replace_block() {
@@ -157,7 +167,7 @@ if [ -z "$HOST_USER" ]; then
   [ -n "$HOST_USER" ] || die 1 "推断不出宿主机用户名，请用 --host-user 指定（宿主机上运行 whoami 可以看到）"
   HOST_USER_FROM="推断"
 fi
-ok "宿主机用户名${HOST_USER_FROM:+（$HOST_USER_FROM）}：$HOST_USER"
+ok "宿主机用户名${HOST_USER_FROM:+（${HOST_USER_FROM}）}：$HOST_USER"
 
 # ---------------------------------------------------------------- 4. 密钥
 step "SSH 密钥与别名"
@@ -229,14 +239,18 @@ fi
 ok "ssh $ALIAS 免密登录成功"
 
 # ---------------------------------------------------------------- 7. 宿主机端配置
-step "配置宿主机（tmux、PATH、环境变量、日志目录）"
+step "配置宿主机（tmux、PATH、环境变量、日志目录、钥匙串）"
 # 用 base64 通过命令行传脚本，而不是走 stdin：脚本里的子进程（交互 zsh、brew）读 stdin 时不会吞掉后面的脚本
 HOST_B64=$(base64 < "$SCRIPT_DIR/setup-host.sh" | tr -d '\n')
 # shellcheck disable=SC2029
-HOST_OUT=$(ssh "$ALIAS" "bash -c \"\$(printf %s $HOST_B64 | base64 --decode)\" setup-host" < /dev/null) || { printf '%s\n' "$HOST_OUT" | sed 's/^/   /'; die 1 "宿主机端配置失败"; }
+HOST_OUT=$(ssh "$ALIAS" "bash -c \"\$(printf %s $HOST_B64 | base64 --decode)\" setup-host${KEYCHAIN:+ --keychain $KEYCHAIN}" < /dev/null) || { printf '%s\n' "$HOST_OUT" | sed 's/^/   /'; die 1 "宿主机端配置失败"; }
 printf '%s\n' "$HOST_OUT" | grep '^\[setup-host\]' | sed 's/^\[setup-host\] /   · /'
 HOST_HOME=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_HOME=//p')
 HOST_SPEC=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_SPEC=//p')
+HOST_KEYCHAIN=$(printf '%s\n' "$HOST_OUT" | sed -n 's/^HOST_KEYCHAIN=//p')
+if [ "$KEYCHAIN" = on ] && [ "$HOST_KEYCHAIN" != 1 ]; then
+  echo "   ! 钥匙串访问没有启用成功，见上面的警告。hostrun 照常可用，只是读不到钥匙串"
+fi
 [ -n "$HOST_HOME" ] || die 1 "没拿到宿主机主目录"
 ok "宿主机：${HOST_SPEC}；主目录 $HOST_HOME"
 
@@ -254,6 +268,7 @@ mkdir -p "$CONF_DIR"
   while [ $i -lt ${#MAPS[@]} ]; do printf ' %q' "${MAPS[$i]}"; i=$((i + 1)); done
   printf ' )\n'
   printf 'VM_NAME=%q\n' "$VM_NAME"
+  printf 'KEYCHAIN=%q\n' "$KEYCHAIN"
   printf 'REPO=%q\n' "$REPO"
 } > "$CONF_DIR/env"
 mkdir -p "$HOME/.local/bin"
@@ -313,12 +328,17 @@ if [ $WRITE_CLAUDE_MD -eq 1 ]; then
 }- \`${m%%=/*}/<X>\`（虚拟机） ⇔ \`/${m#*=/}/<X>\`（宿主机）"
   done
   if [ -n "$SHARE_ROOT" ]; then EXAMPLE_ROOT=$SHARE_ROOT; else EXAMPLE_ROOT=${MAPS[0]%%=/*}; fi
+  if [ "$HOST_KEYCHAIN" = 1 ]; then
+    KEYCHAIN_NOTE="- **钥匙串可用：** 通过 \`hostrun\`（包括转发命令）运行的任务能读宿主机的钥匙串，\`gh\`、\`lark-cli\` 等的登录状态和在宿主机终端里一样。直接用 \`ssh $ALIAS '…'\` 运行的命令读不到，需要钥匙串的命令一律走 \`hostrun\`。"
+  else
+    KEYCHAIN_NOTE="- **钥匙串不可用：** 宿主机钥匙串里的登录状态（\`gh\`、\`lark-cli\` 等）通过 SSH 读不到。用户同意的话，运行 \`setup-vm.sh --keychain on\` 打开。"
+  fi
 
   # 用环境变量替换模板里的 {{名字}}
   render() {
     VM_IP="${VM_IP:-未知}" VM_USER="$(id -un)" HOST_IP="$HOST_IP" HOST_USER="$HOST_USER" \
     HOST_HOME="$HOST_HOME" HOST_SPEC="$HOST_SPEC" HOST_ALIAS="$ALIAS" REPO="$REPO" \
-    PATH_MAP="$PATH_MAP" EXAMPLE_ROOT="$EXAMPLE_ROOT" \
+    PATH_MAP="$PATH_MAP" EXAMPLE_ROOT="$EXAMPLE_ROOT" KEYCHAIN_NOTE="$KEYCHAIN_NOTE" \
       perl -pe 's/\{\{(\w+)\}\}/exists $ENV{$1} ? $ENV{$1} : "{{$1}}"/ge' "$1"
   }
 

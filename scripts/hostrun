@@ -82,6 +82,22 @@ drop_job() {
 
 mkdir -p $J && chmod 700 $J
 
+# 钥匙串模式（setup-vm.sh --keychain on）：tmux 服务由 LaunchAgent 在桌面登录会话里启动，任务才能读钥匙串。
+# 服务没在运行时先让 launchd 把它拉起来，不能从 SSH 直接启动（那样的服务读不到钥匙串）
+LA=com.claude-vm-hostrun.tmux
+la_installed() { [[ -f $HOME/Library/LaunchAgents/$LA.plist ]] }
+la_running() { launchctl print gui/$UID/$LA 2>/dev/null | grep -q 'state = running' }
+ensure_server() {
+  la_installed || return 0
+  la_running && return 0
+  if launchctl print gui/$UID >/dev/null 2>&1; then
+    launchctl kickstart gui/$UID/$LA >/dev/null 2>&1
+    local i
+    for i in {1..30}; do la_running && { sleep 0.2; return 0 }; sleep 0.1; done
+  fi
+  print -u2 "提醒：宿主机现在没有登录桌面，这个任务读不到钥匙串（gh、lark-cli 等会显示未登录）"
+}
+
 # 清理：前台任务结束 10 分钟后删除，其余的保留 7 天
 prune() {
   local f b
@@ -136,6 +152,7 @@ case $action in
       cd -- $cwd || exit 97
       exec zsh -c $cmd
     fi
+    ensure_server
     if running $name; then print -u2 "宿主机上已经有同名任务在运行：$name"; exit 4; fi
     prune
     drop_job $name
@@ -187,6 +204,10 @@ case $action in
     else print -u2 "没有在运行的任务：$name"; exit 1; fi ;;
 
   ls)
+    if la_installed; then
+      if la_running; then print "任务服务：运行在宿主机桌面登录会话里，任务能读钥匙串"
+      else print "任务服务：钥匙串模式已启用，但服务没在运行（宿主机可能没有登录桌面）"; fi
+    fi
     print "运行中的任务："
     n=0
     if have_tmux; then
@@ -483,7 +504,7 @@ case "${1:-}" in
       echo "已创建转发命令：$n → 宿主机"
       found=$(command -v "$n" 2>/dev/null)
       if [ -n "$found" ] && [ "$found" != "$target" ]; then
-        err "注意：虚拟机里还有另一个 ${n}（$found）排在前面，转发命令暂时不会生效。卸载虚拟机里的那一份后才会用到宿主机的"
+        err "注意：虚拟机里还有另一个 ${n}（${found}）排在前面，转发命令暂时不会生效。卸载虚拟机里的那一份后才会用到宿主机的"
       fi
     done
     exit $rc ;;
@@ -521,7 +542,7 @@ case "${1:-}" in
         err "宿主机的 ~/.claude/skills 没有共享进虚拟机，没法链接 $n"; rc=1; continue
       fi
       if [ ! -f "$src/SKILL.md" ]; then
-        err "宿主机上没有这个 skill：$HOST_HOME/.claude/skills/$n（要有 SKILL.md）"; rc=1; continue
+        err "宿主机上没有这个 skill：$HOST_HOME/.claude/skills/${n}（要有 SKILL.md）"; rc=1; continue
       fi
       dest="$HOME/.claude/skills/$n"
       if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
@@ -530,7 +551,7 @@ case "${1:-}" in
       if [ -e "$dest" ] || [ -L "$dest" ]; then
         err "虚拟机里已经有 ${dest}，没有覆盖它"; rc=1; continue
       fi
-      mkdir -p "$HOME/.claude/skills" && ln -s "$src" "$dest" && echo "已链接 skill：$n → $src（新开的会话里生效）"
+      mkdir -p "$HOME/.claude/skills" && ln -s "$src" "$dest" && echo "已链接 skill：$n → ${src}（新开的会话里生效）"
     done
     exit $rc ;;
 

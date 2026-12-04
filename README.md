@@ -32,6 +32,7 @@
 - **两边看到同一份文件。** 宿主机的主目录（或其中几个目录）共享进虚拟机。虚拟机里改的代码，物理机上直接能编译；物理机生成的产物，虚拟机里立刻能看到，不需要拷贝。
 - **`hostrun` 把下发变成一条命令。** 它自动把虚拟机路径换算成宿主机路径（符号链接、Finder 替身都能识别），输出和退出码原样返回。
 - **任务不会因为断线或超时丢掉。** 所有任务都跑在宿主机的 tmux 里，前台模式只是跟着看输出。本地被中断、Claude 的命令工具超时、SSH 断开，任务都继续运行，可以用 `hostrun --ls` 找到、用 `--attach` 接回输出和退出码。
+- **可以用宿主机钥匙串里的登录状态（可选）。** 打开 `--keychain on` 后，任务用的 tmux 服务运行在宿主机的桌面登录会话里，`gh`、`lark-cli` 这类把凭据存在钥匙串里的工具，通过 `hostrun` 也能正常用。不需要保存或输入任何密码。
 - **SSH 下的环境和终端里一致。** 配置时把宿主机终端里的 PATH 和环境变量（Homebrew 镜像、conda、LANG 等）存一份快照，通过 SSH 执行的命令也能用上。
 - **工具和 skill 都装在宿主机上。** 虚拟机里只留 Claude 自己。命令行工具装在宿主机，需要时用 `hostrun --shim` 建一个转发命令，在虚拟机里像本地命令一样调用；skill 的文件也装在宿主机，用 `hostrun --link-skill` 链接进虚拟机。
 - **规则让 Claude 自己判断。** 配置脚本往虚拟机的 `~/.claude/CLAUDE.md` 写一小段核心规则（哪些操作交给宿主机、宿主机上的事自己做），并安装一个按需加载的 skill，里面是详细用法和排错。之后这台虚拟机上的每个 Claude 会话都会自动遵守。
@@ -63,9 +64,10 @@
 - 通过 `ssh host` 下发的命令，以宿主机登录用户的权限执行，能做的事情和你在宿主机上打开终端一样多。
 - 共享进来的宿主机目录在虚拟机里是可读写的。共享整个主目录时，虚拟机也读得到 `~/.ssh`、`~/.aws` 这类凭据；想收窄的话只共享需要的目录，见「常见问题」。
 - 所以，虚拟机里 Claude 的权限设置（auto 模式、允许清单）同样决定了它能对宿主机做什么。
+- 打开钥匙串模式（`--keychain on`）后，`hostrun` 的任务能读宿主机钥匙串里不需要弹窗确认的凭据，权限和你在宿主机终端里一样。默认不打开。
 - 虚拟机的快照救不了宿主机：Claude 在宿主机上做的改动是真实的，建议宿主机开着 Time Machine。
 
-宿主机只会多出这些东西：tmux（Homebrew 安装）、`~/.zshenv` 里一段带标记的配置（PATH 和环境变量快照）、`~/.ssh/authorized_keys` 里每台虚拟机各一行公钥，以及 `~/.cache/vmjobs/` 任务日志目录。
+宿主机只会多出这些东西：tmux（Homebrew 安装）、`~/.zshenv` 里一段带标记的配置（PATH 和环境变量快照）、`~/.ssh/authorized_keys` 里每台虚拟机各一行公钥，以及 `~/.cache/vmjobs/` 任务日志目录。打开钥匙串模式时，还有 `~/Library/LaunchAgents/com.claude-vm-hostrun.tmux.plist` 和 `~/.config/claude-vm-hostrun/tmux.conf`。
 
 环境变量快照会把你在 `~/.zshrc` 里导出的变量原样写进 `~/.zshenv`。如果其中有 API 密钥，它们会多出现在一个文件里（同一台机器、同一个用户）。
 
@@ -93,7 +95,24 @@ sudo launchctl config user umask 002
 
 > 按 `/Volumes/My Shared Files/Home/code/claude-vm-hostrun/REPLICATE.md` 把这台虚拟机配好。
 
+想让 `gh`、`lark-cli` 这类工具的登录状态在虚拟机里也能用（推荐，见下面的「钥匙串」）：
+
+```bash
+bash "/Volumes/My Shared Files/Home/code/claude-vm-hostrun/scripts/setup-vm.sh" --keychain on
+```
+
 以后宿主机 IP 变了、在宿主机上装了新工具或改了环境变量，重新运行一次 `setup-vm.sh` 就行。不带参数时它会沿用上一次的设置。
+
+## 钥匙串
+
+**问题：** 很多命令行工具把登录凭据存在 macOS 钥匙串里（`gh`、飞书 `lark-cli`、部分 git 凭据等）。钥匙串只对桌面登录会话开放，SSH 会话读不到，所以这些工具通过 SSH 调用时会显示「未登录」或 `keychain access blocked`。
+
+**做法：** `setup-vm.sh --keychain on` 会在宿主机上装一个 LaunchAgent（`com.claude-vm-hostrun.tmux`），登录桌面后自动在桌面登录会话里启动任务用的 tmux 服务。`hostrun` 的所有任务（包括转发命令）都跑在这个服务里，所以能和宿主机终端一样读钥匙串。不需要保存或输入任何密码。
+
+- 前提是宿主机有人登录着桌面。宿主机重启后、登录桌面之前，任务会退回到读不到钥匙串的状态，`hostrun` 会给出提醒。
+- 直接用 `ssh host '…'` 运行的命令仍然读不到钥匙串；需要钥匙串的命令要走 `hostrun`。
+- 个别钥匙串条目第一次被新程序访问时，宿主机屏幕上会弹出确认框，需要在宿主机上点一次「始终允许」。
+- `hostrun --ls` 的第一行会显示当前状态。关闭：`setup-vm.sh --keychain off`。
 
 ## hostrun 用法
 
@@ -222,14 +241,16 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 | 在 Claude 输入框里用 `!` 运行命令 | 命令在虚拟机里执行，`~` 是虚拟机自己的主目录，找不到宿主机上的项目 | 宿主机上的事交给 Claude 用 `hostrun` 做 |
 | 前台命令被中断后变成孤儿进程 | 早期版本直接用 ssh 执行：`hostrun npm run build` 超时后，本地的 ssh 退出了，宿主机上的进程还在跑，看不到也接不回 | 所有任务都放进宿主机的 tmux，前台只是跟着看输出；中断后用 `--ls`、`--attach`、`--kill` 管理 |
 | SSH 下的环境变量不全 | 只有 PATH 和终端里一致，Homebrew 镜像、conda、LANG 等变量没带上，`brew install` 走了默认源 | 配置时把终端里导出的环境变量也存进快照 |
-| 设置了 UTF-8 的 LANG 之后脚本出错 | `"$CPU，$NCPU 核"` 报 `unbound variable`：UTF-8 环境下，bash 3.2 把变量名后面紧跟的中文标点当成了变量名的一部分 | 变量后面紧跟非 ASCII 字符时一律写成 `${变量}`；`tests/test-local.sh` 里的 shellcheck 和回归测试会把关 |
+| 设置了 UTF-8 的 LANG 之后脚本出错 | `"$CPU，$NCPU 核"` 报 `unbound variable`：UTF-8 环境下，bash 3.2 把变量名后面紧跟的中文标点当成了变量名的一部分。修过一次后，新写的代码里又犯了一次 | 变量后面紧跟非 ASCII 字符时一律写成 `${变量}`；`tests/test-local.sh` 会扫描所有脚本，发现这种写法就失败 |
 | 快照把自己读了回来 | 第二次运行时，旧快照里的变量被当成「终端里的环境」再存一遍，删掉的变量永远删不掉 | 读取终端环境时用 `env -i` 启动干净的 shell，并让旧快照段不生效 |
 | 配置文件里的标记不成对 | 只剩开始标记、没有结束标记时，重跑脚本会把标记后面的内容全部删掉 | 脚本改写前先检查标记是否成对，不成对就停下来，不改文件 |
 | 后台任务和用户自己的 tmux 混在一起 | `hostrun --kill dev` 可能结束用户自己叫 `dev` 的 tmux 会话 | 任务改用独立的 tmux 服务（`tmux -L vmjobs`），并且不读用户的 tmux 配置 |
 | 参数以 `=` 开头 | `hostrun test a == b` 报 `= not found`：zsh 把 `==` 当成命令路径去展开 | 参数统一用单引号转义，不用 `printf %q` |
 | 用符号链接进入共享目录 | 在 `~/code`（指向共享目录的符号链接）下运行 hostrun，报「宿主机看不到」 | 换算路径前先解析符号链接 |
 | bash 的 trap 要等子进程结束才执行 | 本地收到终止信号后，「任务还在运行」的提示要等 ssh 跑完才打印，已经晚了 | ssh 放到后台再 `wait`，信号一到 trap 立刻执行 |
-| 以为宿主机上的工具装了就能用 | 宿主机上有飞书 `lark-cli`，但通过 SSH 调用报 `keychain access blocked`：它的密钥在钥匙串里。如果直接卸载虚拟机里的那一份，飞书相关的 skill 会全部失效 | 卸载虚拟机里的工具之前，先用 `ssh host '工具 状态命令'` 确认宿主机上的那份在 SSH 下能用；`lark-cli` 需要用户在宿主机终端里运行一次 `lark-cli config keychain-downgrade` |
+| 以为宿主机上的工具装了就能用 | 宿主机上有飞书 `lark-cli`，但通过 SSH 调用报 `keychain access blocked`：它的密钥在钥匙串里。如果直接卸载虚拟机里的那一份，飞书相关的 skill 会全部失效 | 打开钥匙串模式，让任务跑在宿主机的桌面登录会话里。卸载虚拟机里的工具之前，先用 `hostrun 工具 状态命令` 确认宿主机上的那份能用 |
+| 用密码解锁钥匙串 | 想把宿主机登录密码存起来，每次用 `security unlock-keychain` 解锁 | 不这样做：密码会以明文形式留在文件里。改用钥匙串模式，钥匙串本来就在桌面登录时解锁了，让任务跑进那个会话即可 |
+| 可选功能的默认值写成「关闭」 | 不带参数重跑配置脚本时，把手动装好的 LaunchAgent 卸载了 | 没指定时沿用上次的设置；从没设置过就不去动它。只有明确传 `on`、`off` 才改 |
 | 管理子命令和真实命令重名 | 早期的 `hostrun ls -la` 被当成「列出后台任务」 | 管理功能统一改成 `--ls`、`--log` 这类以 `--` 开头的参数 |
 | 通过 stdin 把脚本传给 `bash -s` | 脚本里的子进程读 stdin 时，会把后面的脚本吞掉 | 脚本用 base64 编码后，通过命令行参数传过去 |
 | Homebrew 的依赖关系记录不全 | `brew deps` 没列出 node 实际链接的库，手动按清单删会把 node 弄坏 | 只卸载顶层的包，再运行 `brew autoremove` |

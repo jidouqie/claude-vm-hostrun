@@ -113,6 +113,15 @@ else
   fail "中断后接回失败：退出码 ${RC}，输出 $(printf '%s' "$OUT" | tr '\n' '|')"
 fi
 
+# 9. 钥匙串（启用了 --keychain on 才检查）
+if [ "${KEYCHAIN:-off}" = on ]; then
+  if hostrun -n 'security show-keychain-info "$HOME/Library/Keychains/login.keychain-db"' >/dev/null 2>&1; then
+    pass "hostrun 的任务能读宿主机钥匙串"
+  else
+    fail "hostrun 的任务读不到钥匙串：宿主机可能没有登录桌面，或 LaunchAgent 没运行（重新运行 setup-vm.sh 看提示）"
+  fi
+fi
+
 # 清理测试留下的东西（目录名和任务名都带本进程号，不会碰到别的文件）
 cd / || true
 [ -n "$TEST_VM" ] && [ -d "$TEST_VM/$D" ] && rm -rf "${TEST_VM:?}/${D:?}"

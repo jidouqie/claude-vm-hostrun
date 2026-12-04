@@ -30,5 +30,6 @@ hostrun --ls                    # 看宿主机上正在跑的任务
 ```
 
 - 所有任务都跑在宿主机的 tmux 里。**前台命令超时或被中断后任务不会停**：用 `hostrun --ls` 找到它（名字是 `fg-` 开头），再 `hostrun --attach <名字>` 接回输出和退出码，或 `hostrun --kill <名字>` 结束。不要直接重跑一遍。
+{{KEYCHAIN_NOTE}}
 - 当前目录不在共享目录里时 `hostrun` 会报错。和目录无关的命令（比如 `brew install`）用 `ssh {{HOST_ALIAS}} '命令'`。
 - 访问 {{HOST_IP}} 或共享目录被 Claude Code 沙箱拦住时（`No route to host`、`Operation not permitted`），关闭沙箱重新运行。

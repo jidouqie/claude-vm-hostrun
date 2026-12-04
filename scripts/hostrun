@@ -33,6 +33,12 @@ usage() {
   hostrun --path 路径…                         把虚拟机路径换算成宿主机路径（支持符号链接和 Finder 替身）
   hostrun --fixperms 路径…                     让共享目录里的文件对组可写，修复宿主机上 Permission denied
 
+工具和 skill 都装在宿主机上，虚拟机里只做转发：
+  hostrun --shim 命令名…                       给宿主机上的命令建一个转发命令（放在 ~/.local/bin），之后在虚拟机里像本地命令一样用
+  hostrun --unshim 命令名…                     删除转发命令
+  hostrun --shims                              列出已有的转发命令
+  hostrun --link-skill 名字…                   把宿主机 ~/.claude/skills/ 里的 skill 链接进虚拟机，让这里的 Claude 能加载
+
 前台命令被中断或超时后，任务不会停：用 --ls 找到它（名字是 fg- 开头），再 --attach 接回或 --kill 结束。
 在终端里按 Ctrl-C 会同时结束宿主机上的任务。
 -T 秒：最多等这么久；超时后以退出码 124 返回，任务继续运行。
@@ -333,6 +339,58 @@ valid_num() {
 # 用单引号转义参数。不用 printf %q：它不转义 = 开头的词，zsh 会把 == 、=ls 这类参数当成命令路径去展开
 q() { local s=$1 sq="'" rp="'\\''"; printf "'%s'" "${s//$sq/$rp}"; }
 
+# ---------- 宿主机路径 → 虚拟机路径（to_host 的反方向）----------
+to_vm() {
+  local p=$1 i=0 m v h
+  if [ -n "$SHARE_ROOT" ]; then
+    case "$p" in
+      "$HOST_HOME") printf '%s\n' "$SHARE_ROOT"; return 0 ;;
+      "$HOST_HOME"/*) printf '%s\n' "$SHARE_ROOT${p#"$HOST_HOME"}"; return 0 ;;
+    esac
+  fi
+  while [ $i -lt ${#SHARE_MAPS[@]} ]; do
+    m=${SHARE_MAPS[$i]}; i=$((i + 1))
+    v=${m%%=/*}; h=/${m#*=/}
+    case "$p" in
+      "$h") printf '%s\n' "$v"; return 0 ;;
+      "$h"/*) printf '%s\n' "$v${p#"$h"}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# ---------- 转发命令（shim）----------
+SHIM_DIR="$HOME/.local/bin"
+SHIM_MARK="# claude-vm-hostrun shim"
+exec_mode=0
+is_shim() { [ "$(sed -n '2p' "$1" 2>/dev/null)" = "$SHIM_MARK" ]; }
+valid_tool() {
+  case "$1" in ""|.*|*[!A-Za-z0-9._+-]*) err "名字只能包含字母、数字和 . _ + -：$1"; return 1 ;; esac
+}
+
+# 转发命令的参数：指向共享目录的绝对路径换成宿主机路径（包括 --选项=路径 的写法），其余原样。
+# 指向虚拟机本地文件的参数宿主机看不到，给出提醒。
+host_arg() {
+  local a=$1 k v hp
+  case "$a" in
+    /*)
+      if hp=$(map_prefix "${a%/}"); then printf '%s' "$hp"; return 0; fi
+      warn_local "$a" ;;
+    -*=/*)
+      k=${a%%=*}; v=${a#*=}
+      if hp=$(map_prefix "${v%/}"); then printf '%s=%s' "$k" "$hp"; return 0; fi
+      warn_local "$v" ;;
+  esac
+  printf '%s' "$a"
+}
+warn_local() {
+  case "$1" in
+    "$HOME"/*|/tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*)
+      [ -e "$1" ] && err "提醒：$1 是虚拟机本地的文件，宿主机看不到。先把它放到共享目录里。" ;;
+  esac
+  return 0
+}
+
 # 解析「任务名 [-T 秒]」
 name_and_timeout() {
   name="${1:-}"; valid_name "$name" || exit 1; shift
@@ -404,34 +462,117 @@ case "${1:-}" in
     remote n kill "$name"
     exit $? ;;
 
+  --shim)
+    # 给装在宿主机上的命令建一个转发命令：虚拟机里像本地命令一样调用，实际在宿主机上执行
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    mkdir -p "$SHIM_DIR"; rc=0
+    for n in "$@"; do
+      valid_tool "$n" || { rc=1; continue; }
+      target="$SHIM_DIR/$n"
+      if [ -e "$target" ] && ! is_shim "$target"; then
+        err "$target 已经存在，而且不是转发命令，没有覆盖它"; rc=1; continue
+      fi
+      # shellcheck disable=SC2029
+      if ! ssh -n "$HOST_ALIAS" "command -v $(q "$n") >/dev/null 2>&1"; then
+        err "宿主机上找不到命令 ${n}（先在宿主机上装好；刚装的话重新运行 setup-vm.sh 刷新 PATH）"; rc=1; continue
+      fi
+      printf '%s\n' '#!/bin/bash' "$SHIM_MARK" \
+        "# $n 装在宿主机上，这里只负责转发。删除：hostrun --unshim $n" \
+        "exec \"\$HOME/.local/bin/hostrun\" --exec $(q "$n") \"\$@\"" > "$target"
+      chmod +x "$target"
+      echo "已创建转发命令：$n → 宿主机"
+      found=$(command -v "$n" 2>/dev/null)
+      if [ -n "$found" ] && [ "$found" != "$target" ]; then
+        err "注意：虚拟机里还有另一个 ${n}（$found）排在前面，转发命令暂时不会生效。卸载虚拟机里的那一份后才会用到宿主机的"
+      fi
+    done
+    exit $rc ;;
+
+  --unshim)
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    rc=0
+    for n in "$@"; do
+      valid_tool "$n" || { rc=1; continue; }
+      target="$SHIM_DIR/$n"
+      if [ -f "$target" ] && is_shim "$target"; then
+        rm -f -- "$target" && echo "已删除转发命令：$n"
+      else
+        err "没有名为 $n 的转发命令"; rc=1
+      fi
+    done
+    exit $rc ;;
+
+  --shims)
+    n=0
+    for f in "$SHIM_DIR"/*; do
+      [ -f "$f" ] && is_shim "$f" || continue
+      echo "$(basename "$f")"; n=$((n + 1))
+    done
+    [ $n -gt 0 ] || echo "（还没有转发命令）"
+    exit 0 ;;
+
+  --link-skill)
+    # skill 的文件装在宿主机的 ~/.claude/skills/ 里；这里建一个符号链接，让虚拟机里的 Claude 能加载它
+    shift; [ $# -gt 0 ] || { usage >&2; exit 1; }
+    rc=0
+    for n in "$@"; do
+      valid_tool "$n" || { rc=1; continue; }
+      if ! src=$(to_vm "$HOST_HOME/.claude/skills/$n"); then
+        err "宿主机的 ~/.claude/skills 没有共享进虚拟机，没法链接 $n"; rc=1; continue
+      fi
+      if [ ! -f "$src/SKILL.md" ]; then
+        err "宿主机上没有这个 skill：$HOST_HOME/.claude/skills/$n（要有 SKILL.md）"; rc=1; continue
+      fi
+      dest="$HOME/.claude/skills/$n"
+      if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+        echo "已经链接过：$n"; continue
+      fi
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        err "虚拟机里已经有 ${dest}，没有覆盖它"; rc=1; continue
+      fi
+      mkdir -p "$HOME/.claude/skills" && ln -s "$src" "$dest" && echo "已链接 skill：$n → $src（新开的会话里生效）"
+    done
+    exit $rc ;;
+
+  --exec) shift; exec_mode=1 ;;
+
   --*) err "未知选项：$1（用 hostrun --help 查看用法）"; exit 1 ;;
 esac
 
 # ---------- 执行命令 ----------
 workdir="$PWD"; detach=""; tty=0; stdin_mode=i
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
-    -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
-    -t) tty=1; shift ;;
-    -n) stdin_mode=n; shift ;;
-    --) shift; break ;;
-    *) break ;;
-  esac
-done
-[ $# -gt 0 ] || { usage >&2; exit 1; }
-
-if ! hdir=$(to_host "$workdir"); then
-  err "工作目录不在共享目录里，宿主机看不到：$workdir"
-  err "请先 cd 到共享目录里的项目，或用 -C 指定一个共享路径 / 宿主机路径；和目录无关的命令可以用 ssh $HOST_ALIAS '命令'"
-  exit 1
-fi
-
-if [ $# -eq 1 ]; then
-  cmd="$1"
-else
+if [ $exec_mode -eq 1 ]; then
+  # 转发命令走这里：所有参数都属于被转发的命令，不解析 -C、-d 这些选项。
+  # 当前目录不在共享目录里时退回到宿主机的主目录（命令行工具大多和目录无关）。
+  [ $# -gt 0 ] || { usage >&2; exit 1; }
+  hdir=$(to_host "$PWD") || hdir=$HOST_HOME
   cmd=""
-  for a in "$@"; do cmd="$cmd$(q "$a") "; done
+  for a in "$@"; do cmd="$cmd$(q "$(host_arg "$a")") "; done
+else
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -C) [ $# -ge 2 ] || { err "-C 后面缺少目录"; exit 1; }; workdir="$2"; shift 2 ;;
+      -d) [ $# -ge 2 ] || { err "-d 后面缺少任务名"; exit 1; }; detach="$2"; valid_name "$detach" || exit 1; shift 2 ;;
+      -t) tty=1; shift ;;
+      -n) stdin_mode=n; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || { usage >&2; exit 1; }
+
+  if ! hdir=$(to_host "$workdir"); then
+    err "工作目录不在共享目录里，宿主机看不到：$workdir"
+    err "请先 cd 到共享目录里的项目，或用 -C 指定一个共享路径 / 宿主机路径；和目录无关的命令可以用 ssh $HOST_ALIAS '命令'"
+    exit 1
+  fi
+
+  if [ $# -eq 1 ]; then
+    cmd="$1"
+  else
+    cmd=""
+    for a in "$@"; do cmd="$cmd$(q "$a") "; done
+  fi
 fi
 
 # -t：交互式命令，分配终端直接执行，不经过 tmux

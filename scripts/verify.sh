@@ -72,6 +72,12 @@ OUT=$(printf 'x\ny\nz\n' | hostrun 'wc -l' 2>&1 | tr -d ' ')
 OUT=$(printf '1\n2\n3\n' | while read -r x; do hostrun --ls >/dev/null 2>&1; hostrun -n true; printf '%s' "$x"; done)
 [ "$OUT" = "123" ] && pass "管理命令和 -n 不会吞掉循环里的标准输入" || fail "循环里的标准输入被吞掉了：$OUT"
 
+# 5b. 转发命令：路径参数换算成宿主机路径；当前目录不在共享目录里时退回宿主机主目录
+OUT=$(cd / && hostrun --exec printf '%s|' "$TEST_VM/a b" "--out=$TEST_VM/x" 'echo hi; echo no' 2>&1)
+[ "$OUT" = "$TEST_HOST/a b|--out=$TEST_HOST/x|echo hi; echo no|" ] && pass "转发命令：路径参数自动换算，参数原样传递" || fail "转发命令的参数不对：$OUT"
+OUT=$(cd / && hostrun --exec pwd 2>&1)
+[ "$OUT" = "$HOST_HOME" ] && pass "转发命令：不在共享目录里时在宿主机主目录执行" || fail "转发命令的工作目录不对：$OUT"
+
 # 6. 虚拟机新建的文件，宿主机能写（用新开的 zsh，验证 ~/.zshenv 里的 umask 生效）
 zsh -c "mkdir -p '$TEST_VM/$D' && echo vm > '$TEST_VM/$D/f'"
 if ssh -n "$HOST_ALIAS" "echo host >> '$TEST_HOST/$D/f' && touch '$TEST_HOST/$D/g'" 2>/dev/null; then

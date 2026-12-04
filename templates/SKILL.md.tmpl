@@ -61,6 +61,32 @@ hostrun --fixperms 路径…              让共享目录里的文件对组可�
 
 宿主机上的 dev server 要从虚拟机访问时，让它监听 0.0.0.0，在虚拟机里打开 `http://{{HOST_IP}}:端口`。
 
+## 工具和 skill 装在哪里
+
+虚拟机里只留 Claude 自己。命令行工具、运行时、全局包、skill 都装在宿主机上，使用也在宿主机上。
+
+**装命令行工具**（用户说「装一下 xxx」）：
+1. 在宿主机上装：`ssh {{HOST_ALIAS}} 'brew install xxx'`（或 `npm i -g`、`pip install`、`uv tool install`、`cargo install`）。
+2. 装完如果 `ssh {{HOST_ALIAS}} 'command -v xxx'` 找不到，重新运行 `bash "{{REPO}}/scripts/setup-vm.sh"` 刷新 PATH 快照。
+3. 需要在虚拟机里直接敲 `xxx` 调用时（比如某个 skill 的脚本里写死了这个命令名）：`hostrun --shim xxx`。之后 `xxx 参数…` 会在宿主机上执行，输出和退出码原样返回。
+
+**转发命令（shim）的行为：**
+- 放在虚拟机的 `~/.local/bin/` 里。`hostrun --shims` 列出，`hostrun --unshim xxx` 删除。
+- 当前目录在共享目录里时，在宿主机对应的目录里执行；否则在宿主机的主目录里执行。
+- 参数里指向共享目录的绝对路径会自动换成宿主机路径（包括 `--选项=路径` 的写法）。指向虚拟机本地文件的参数宿主机看不到，会给出提醒：先把文件放到共享目录里。
+- 命令在宿主机上生成的文件（比如下载的附件）落在宿主机上；在共享目录里的话，虚拟机对应路径下能直接看到。
+- 虚拟机里如果还装着同名的命令并且排在 PATH 前面，转发命令不会生效；要先卸载虚拟机里的那一份。卸载前先确认宿主机上的那份通过 SSH 能正常工作（尤其是登录状态）。
+
+**装 skill**（用户说「装一个 skill」）：
+1. 在宿主机上执行安装命令，让文件落在宿主机的 `~/.claude/skills/<名字>/`。例如 `ssh {{HOST_ALIAS}} 'cd ~ && npx skills add …'`，或在宿主机上 `git clone` 到那个目录。
+2. `hostrun --link-skill <名字>`：在虚拟机的 `~/.claude/skills/` 里建一个指向它的符号链接。新开的会话里生效。
+3. skill 自带的脚本就在共享目录里，用 `hostrun` 在宿主机上运行它们；skill 依赖的命令行工具按上面的办法装在宿主机。
+
+**例外，先告诉用户再做：**
+- 必须和 Claude 在同一台机器上的东西：Claude 应用本身的插件、桌面扩展。
+- MCP 服务默认由 Claude 在本机启动，会用到虚拟机里的 node 或 python。想让它也跑在宿主机上，可以把启动命令配置成 `ssh {{HOST_ALIAS}} '原来的启动命令'`（标准输入输出会通过 SSH 转发）；需要钥匙串的 MCP 服务不适合这样做。
+- 登录凭据存在宿主机钥匙串里的工具，通过 SSH 用不了（见下面「SSH 下做不到的事」）。这类工具在让它成为唯一的一份之前，先确认 SSH 下能用。
+
 ## 环境
 
 - 通过 SSH 执行时，PATH 和导出的环境变量（Homebrew 镜像、conda、LANG、各种 `*_HOME`）取自宿主机终端的快照，存在宿主机 `~/.zshenv` 的 claude-vm-hostrun 段里。
@@ -84,6 +110,7 @@ SSH 会话读不到宿主机的钥匙串，也弹不出图形界面的授权窗�
 | git push / pull / clone | 走宿主机的 GitHub SSH 密钥。`hostrun 'ssh -T git@github.com'` 测试；远程地址改成 `git@github.com:用户/仓库.git` |
 | `gh` 显示未登录 | 只读操作可以改用 git 命令；建仓库、改可见性确实需要 `gh` 登录，请用户在宿主机上做这一步 |
 | 需要 token 的命令行工具 | 看它是否支持配置文件或环境变量认证 |
+| 飞书 `lark-cli` 报 `keychain access blocked` | 它的密钥在钥匙串里。需要用户在宿主机的终端里运行一次 `lark-cli config keychain-downgrade`，把密钥改存到本地文件（代价是这个用户下的任何程序都能读到）。这是安全设置上的取舍，由用户决定并执行 |
 | `sudo`、网页登录、验证码 | 必须用户本人操作 |
 | 系统设置、隐私授权、`authorized_keys` | 必须用户本人操作 |
 

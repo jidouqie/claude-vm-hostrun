@@ -290,6 +290,7 @@ git 推送是例外：只要宿主机上有一把已经登记到 GitHub 的 SSH 
 | 卸载一个包，`python3` 换了版本 | 卸载 whisper 时，它带来的 python 3.15 一起被卸掉，`python3` 悄悄变成了系统自带的 3.9.6 | 卸载后检查 `python3 --version`。Homebrew 的带版本号的 python 只提供 `python3.13` 这样的命令，不带版本号的在它的 `libexec/bin` 里，需要自己链接到 PATH 上 |
 | 命令串起来时前一步失败了没发现 | 「先保护要留的库，再卸载」写成一行，保护那步因为参数没有拆开而失败，卸载照样执行了。这次碰巧没有删到要留的库 | 有先后依赖的破坏性操作用 `&&` 连接，前一步失败就停下 |
 | skill 两边各放一份 | 宿主机和虚拟机各有几十个同名 skill，版本差了两个月；宿主机上还有 26 个 skill 链接本来就是坏的，一直没人发现 | 只留一份，放在宿主机的 skill 库，其他地方都用链接。搬之前用 `migrate-skills.sh` 预览 |
+| 两边同时操作同一个 git 仓库 | 在虚拟机里 `git commit` 报 `Could not read <对象>`。原因：宿主机上的 `git fetch`、`git push` 会在后台自动整理对象（打包、删除零散对象），虚拟机里的 git 正好在这时去读。仓库没有坏，提交其实已经成功 | 先在宿主机上确认：`hostrun 'git fsck && git log --oneline -3'`，然后重试。给共享目录里的仓库设置 `git config gc.autoDetach false`，让整理在宿主机的命令返回前做完，不留到后台 |
 | 管理子命令和真实命令重名 | 早期的 `hostrun ls -la` 被当成「列出后台任务」 | 管理功能统一改成 `--ls`、`--log` 这类以 `--` 开头的参数 |
 | 通过 stdin 把脚本传给 `bash -s` | 脚本里的子进程读 stdin 时，会把后面的脚本吞掉 | 脚本用 base64 编码后，通过命令行参数传过去 |
 | Homebrew 的依赖关系记录不全 | `brew deps` 没列出 node 实际链接的库，手动按清单删会把 node 弄坏 | 只卸载顶层的包，再运行 `brew autoremove` |
